@@ -637,6 +637,11 @@ inline Val TypeCheck::CheckTake(Call *c, vector<Node *> &args) {
         Error(c, cat("cannot take ", ExprStr(args[0]), " through a non-writable value (const, "
                      "or a read-only instantiation, §9.5): take writes the empty value back"));
     }
+    if (lv.var && IsOptional(lv.var->type)) {
+        lv.var->narrowed = nullptr;
+        if (auto spec = CurRealFrame().spec; spec && lv.var->ownerspec != spec)
+            spec->record.reboundoptionals.insert(lv.var);
+    }
     args[0]->exprtype = t;
     // A relative link gives the reference it stands for.
     auto vt = IsRelRef(t) ? LoadType(t) : t;
@@ -714,6 +719,11 @@ inline Val TypeCheck::CheckReplace(Call *c, vector<Node *> &args) {
     }
     // A variable now points where either value did.
     if (lv.var && IsRefOrSlice(t) && !lv.var->isglobal) AddBinding(lv.var, nv);
+    if (lv.var && IsOptional(lv.var->type)) {
+        lv.var->narrowed = nullptr;
+        if (auto spec = CurRealFrame().spec; spec && lv.var->ownerspec != spec)
+            spec->record.reboundoptionals.insert(lv.var);
+    }
     auto keep = tracked ? base->lin.empty & ~bits : 0;
     NoteLinearFill(c);
     if (tracked) base->lin.empty = keep;
