@@ -329,6 +329,13 @@ inline bool BuildCMakePart(const Ast &ast, int pkg, const Builder &b, bool wantj
         "endif()\n"
         "# The JIT library: the symbol table pulls what it names out of the target.\n"
         "add_library(", jitname, " SHARED \"", symsrc, "\")\n"
+        "if(MSVC)\n"
+        "    set_source_files_properties(\"", symsrc, "\" PROPERTIES COMPILE_OPTIONS \"/w\")\n"
+        "elseif(CMAKE_C_COMPILER_ID MATCHES \"GNU|Clang\")\n"
+        "    set_source_files_properties(\"", symsrc, "\" PROPERTIES COMPILE_OPTIONS \"-w;-fno-lto\")\n"
+        "else()\n"
+        "    set_source_files_properties(\"", symsrc, "\" PROPERTIES COMPILE_OPTIONS \"-w\")\n"
+        "endif()\n"
         "target_link_libraries(", jitname, " PRIVATE ", p.cmake_target, ")\n"
         "set_target_properties(", jitname, " PROPERTIES PREFIX \"\" OUTPUT_NAME \"", jitname, "\"\n"
         "    LIBRARY_OUTPUT_DIRECTORY \"", out.dir, "\" RUNTIME_OUTPUT_DIRECTORY \"", out.dir, "\"\n"
@@ -556,8 +563,12 @@ inline bool BuildNativePart(const Ast &ast, int pkg, const string &rootfile,
             !WriteFileMakingDirs(symsrc, SymbolTableSource(p.name, externs)))
             throw CompileError { cat("cannot write ", symsrc) };
         // Warnings off: a C library's function declared `void f(void)` here
-        // is what the compiler knows as a builtin with another shape.
+        // is what the compiler knows as a builtin with another shape. LTO off
+        // on this table alone so -flto with -Werror=lto-type-mismatch does not
+        // reject those stub declarations against the real definitions.
         vector<string> symflags = { msvc ? "/w" : "-w" };
+        if (!msvc && (b.tc.name == "gcc" || b.tc.name == "clang"))
+            symflags.push_back("-fno-lto");
         #ifndef _WIN32
             if (!msvc) symflags.push_back("-fPIC");
         #endif
