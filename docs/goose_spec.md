@@ -1190,11 +1190,12 @@ var edges: NodeId[>..] = [];
   literal's `..`, a field default and a global without an initializer all
   need one, and an empty array has no index at all.
 * **Never shrunk.** An array an index or bound type names is never shrunk:
-  `pop`, `pop_n`, `resize`, `clear` and a whole assignment of a resizable
-  one are errors anywhere, directly or through a reference parameter, as is
-  a shrink through a reference that may only bound such an array's storage
-  (§9.5). Its length only grows, and a fixed-size array's never changes, so
-  a value once in range stays in range.
+  `pop`, `pop_n`, `resize`, `clear` and a whole assignment of a resizable one
+  are errors anywhere, directly or through a reference parameter, as is a
+  shrink through a reference that may only bound such an array's storage
+  (§9.5), unless field identity tells the two apart (§9.2). Its length only
+  grows, and a fixed-size array's never changes, so a value once in range
+  stays in range.
 * **What stays out.** `format` and `to_bytes(a, out)` do not write into an
   array of `u8 in x`, which is not a byte array. When `from_bytes` verifies
   an image, it checks each index in the image against its array's length,
@@ -1750,7 +1751,8 @@ overload rendering it.
 A shrink through a reference or of a global cannot see the callers'
 variables, so it is checked at every level. Each function specialization
 records which globals, and which parameters' pointees, it shrinks (directly
-or through its own callees), and what its calls stored into those pointees.
+or through its own callees), with the field each shrink's receiver lies in,
+if any (§9.2), and what its calls stored into those pointees.
 A call is checked as if it performed those shrinks and stores in the caller,
 with each grow-only shrink checked where it stands in the body:
 
@@ -1794,7 +1796,9 @@ point at any array of its type that the root bounds. A shrink through it
 counts as a shrink of each of those arrays: those in variables at the root's
 scope or outside it, and the caller's arrays that a parameter's references
 lead to, for which the callers check the shrink. The same holds where a call
-shrinks what an inexactly rooted argument points at.
+shrinks what an inexactly rooted argument points at. Where the receiver lies
+in a field of a root struct, those arrays are only the ones in that field, of
+whichever such structs the root bounds (field identity, §9.2).
 
 A reference read out of the storage behind a reference parameter
 (`s.text = …` for `s: S&`) may point at anything the callers or the function
@@ -1806,7 +1810,8 @@ type shrunk, or that hold or lead to one: `s.text = copy(t)` in a callee
 frees no global `u8[>..]` the caller views, where the caller's struct refers
 to a local text and a node pool. A struct built from the caller's own struct
 parameter's reference fields leads where those fields do, which the caller's
-callers judge in turn.
+callers judge in turn. Here too, the shrink frees no array that field
+identity (§9.2) tells apart from its receiver.
 
 Nor can a shrink inside a function tell what its parameters point into. A
 parameter's pointee is whatever each call passes, which may be a global, a
@@ -1819,9 +1824,10 @@ where a view of a global or of such a variable is still used after a shrink
 of a parameter's pointee. Each call judges the pair by the arguments it
 passes. A call that may make the two one array is an error, as a still-used
 variable of the caller would be, and a call that passes its own parameters
-on records the pair for its own callers. A call into a recursive cycle still
-being checked is judged again against the pairs the cycle records, once the
-whole cycle has been checked.
+on records the pair for its own callers. Where field identity (§9.2) tells the
+two apart, a call cannot make them one array, whatever roots its arguments
+have. A call into a recursive cycle still being checked is judged again
+against the pairs the cycle records, once the whole cycle has been checked.
 
 ### 5.2 Grow-shrink `[>..<]`
 
@@ -4127,14 +4133,87 @@ roots alike. Exactness matters only to the rules that need the target's
 
 * storing a reference into a relative-reference location (§3.9);
 * converting a reference to an index (`index_of`, §3.3);
-* which array a shrink through a reference frees (§5.1);
+* which array a shrink through a reference frees (§5.1), except as field
+  identity (below) limits it;
 * where a store through a reference lands (the store rule below);
-* the compiler's proof that two references name different arrays.
+* the compiler's proof that two references name different arrays, except
+  where field identity (below) tells them apart.
 
 Without an exact root, each of these takes its conservative answer. A
 relative reference that names a pool (§3.9) is another source of exact
 roots: a load out of one is rooted exactly at that pool, whatever container
 it was read out of.
+
+**Field identity.** A root struct's fields are stored independently, and a
+root struct is owned only by a local or global declaration (§3.4). So the
+arrays of two different fields are never one array, whether the fields are of
+one root type or of two (two instances of a generic root struct with different
+type arguments are two types), and no field's array is the storage of a
+variable that is not a root struct, or of a temporary, except a named result
+that a call builds in place in that field (§7.3). A `const` qualifier (§9.5)
+and a type alias (§3.2) make no other type here: with `type Read = D;`, the
+`text` reached through a `const Read&` is the same field as the `text` reached
+through a `D&`, and `Buf<Read>` is the same type as `Buf<D>`.
+
+A view *lies in* a field where the storage it reaches is that field's own: the
+field's arrays, their elements, or a by-value part of the field. A field
+access on a root struct, or on a reference to one however that reference was
+reached, reaches the field's own storage, and so do slicing, indexing and
+by-value field accesses within it: for `v: View&` whose `src` is a `Source&`,
+`v.src.text[..]` lies in a `Source`'s `text`, whichever `Source` `v.src`
+refers to. Following a reference or slice stored in a field reaches what it
+leads to, which lies in a field only where a field access on it establishes
+that, as above, or where the reference is relative: a self-relative link
+loaded from storage that lies in a field points into that field (§3.4, §3.9),
+and an `in` pool reference whose pool is a root struct's field points into
+that field (§3.9). For a root struct `r` with a slice field `view`,
+`r.view[..]` lies in no field this way, and neither does a slice loaded
+through a reference to `r.view`, what an ordinary reference stored in a field
+leads to (§3.4), or a value read back out of a holder, even where §9.5 roots
+it exactly.
+
+Where a value may be any of several, each of them is judged by itself, and so
+is each of those that may in turn be any of several. A merged value or a
+variable may be any value bound to it, by a store through a reference to its
+slot too, even for a `let` (Merged values, below; §4.4); a parameter of a
+specialization, any argument that a call reaching the specialization passes,
+those of a recursive cycle's back edges included (§7.8), and also any value
+its body binds to it, by assigning a `var` parameter or by a store through a
+reference to its slot; and a call's result, any return that may give it, a
+function value's `return` and `return … from` included (§7.6, §7.9). Each call
+maps those returns to its own arguments, as it does for roots (Merged values,
+below), and it maps a shrink the specialization makes through what a parameter
+points at in the same way (§5.1): such a return, of what a parameter was given
+or of a view within it, and such a shrink are judged by what this call passes,
+not by what other calls reaching the same specialization pass. A null names no
+storage (§3.9), so it is told apart from every view.
+
+Bindings the checker has not seen count too. A `var` reference or slice that
+the same-depth rebinding rule could retarget into an array, and one not bound
+yet that is bound further down a loop body, are not told apart from that
+array, as §5.1 has it, whatever their bindings so far lie in. And any function
+may rebind a global `var` reference or slice, one compiled later included
+(below), so field identity tells such a variable's value apart from nothing; a
+field access through it still establishes that field, as above.
+
+So, whatever their roots, two views name different arrays where each value the
+one may be is told apart from each value the other may be. Two values are told
+apart where they lie in different fields of root structs; where one lies in a
+field and the other is rooted exactly at a temporary or at a variable that is
+neither a root struct nor a named result (a call may build a named result in
+place in a field, §7.3); or where they are told apart without field identity.
+A shrink through a receiver that lies in a field frees only arrays in that
+field, of whichever root struct it may be, and a shrink through a receiver
+that may be any of several frees what a shrink through each of them would.
+Field identity concerns only the storage a view itself reaches: a value that
+holds references or slices, a reference to a slice slot or to a holder, and a
+slice of such values still count as what they hold (§5.1), whatever field they
+lie in or variable they are rooted at. And field identity tells two arrays
+apart without naming either. Two views of one field of one root type, even of
+one instance of a generic root struct, may be one array, and lying in a field
+is no exact root: it allows no one-argument `index_of` (§3.3) or
+relative-reference store (§3.9), and decides no store's destination and no
+outlives judgment.
 
 Rules (scopes ordered by nesting; globals are the outermost scope, §11.1):
 
@@ -4486,6 +4565,9 @@ candidate for it. Then, depending on where `C`'s own root lies:
    `cache.bytes`, so an unrelated reusable byte pool cannot be that buffer.
    Shrinking it still checks every live reference and stored view into
    `buffer`, including those in the caller.
+   Whatever root a read in this case has, a root struct's field selected on
+   what it gives, such as `v.src.text` for a `View&` parameter `v`, still lies
+   in that field (field identity, §9.2).
 4. **A temporary** (§9.2). Everything in it came from the literal's
    initializers, from the call whose result it is, or from the value it is
    a copy of, so its root is theirs: the innermost root among the
