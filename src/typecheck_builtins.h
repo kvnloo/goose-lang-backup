@@ -600,6 +600,11 @@ inline Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node *> 
                              "and ", TypeStr(elem), " has none: ", why, " (§5.4)"));
             if (!c->defaultinit) c->defaultinit = DefaultCall(elem, c->line);
             auto logbase = cur.growlog.size();
+            struct GWatch {
+                int &d;
+                GWatch(int &d_) : d(d_) { d++; }
+                ~GWatch() { d--; }
+            } gw(cur.growlog_depth);
             // The default runs once for each element added, which may be
             // none: one that does not return leaves the call returning still.
             auto entryreach = reachable;
@@ -625,8 +630,14 @@ inline Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node *> 
                 // An element built in place is under construction while
                 // its expression runs (§1.3(4)).
                 auto logbase = cur.growlog.size();
+                auto bip = BuiltInPlace(elem);
+                struct GWatch {
+                    int &d; bool on;
+                    GWatch(int &d_, bool o) : d(d_), on(o) { if (on) d++; }
+                    ~GWatch() { if (on) d--; }
+                } gw(cur.growlog_depth, bip);
                 ElemArg(an, elem, rv);
-                if (BuiltInPlace(elem))
+                if (bip)
                     CheckGrowsSince(logbase, rv,
                                     cat("the element ",
                                         d.kind == B_PUSH ? "pushed into " : "allocated in ",
@@ -636,6 +647,11 @@ inline Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node *> 
             }
             case 'a': {  // An array/slice of the receiver's element type.
                 auto logbase = cur.growlog.size();
+                struct GWatch {
+                    int &d;
+                    GWatch(int &d_) : d(d_) { d++; }
+                    ~GWatch() { d--; }
+                } gw(cur.growlog_depth);
                 // An array literal is the run appended: its elements are the
                 // receiver's, constructed into its storage (§4.2).
                 auto al = Is<ArrayLit>(an);
@@ -1737,7 +1753,7 @@ inline void TypeCheck::GrowOnlyShrinkAt(Node *c, const string &op, VarDef *vd,
     // What the other globals hold may yet be stored by functions not checked
     // so far: they are judged once every one has been.
     if (vd->isglobal) NoteGlobalShrink(c, cat("cannot ", op, " ", what), vd, bound);
-    NoteLiveViews(c, cat("cannot ", op, " ", what), vd, what, true, bound, liveness);
+    NoteLiveViews(c, op, vd, what, true, bound, liveness);
     NoteShrink(vd, bound, SB_UNBALANCED);
     NoteShrinkOrder(vd, bound);
 }
@@ -2078,9 +2094,20 @@ inline void TypeCheck::ApplyCalleeStores(FnSpec *spec, vector<Val> &argvals, Nod
     for (auto i = rec->eventstart; i < end; i++) {
         // Mapped from the body's own record, which an earlier call to it
         // left mapped for that call's arguments.
-        auto e = storeevents[i];
-        if (auto k = i - rec->eventstart; k < rec->bodyevents.size()) {
-            auto &b = rec->bodyevents[k];
+        auto &se = storeevents[i];
+        bool has_be = (i - rec->eventstart) < rec->bodyevents.size();
+        if (has_be) {
+            auto &b = rec->bodyevents[i - rec->eventstart];
+            if (!b.classread && (!b.root || !IsClassRoot(b.root)) && (!b.src || b.src->isglobal) &&
+                se.container == b.container && se.root == b.root && se.src == b.src &&
+                se.exact == b.exact && !se.classread)
+                continue;
+        } else if (!se.classread && (!se.root || !IsClassRoot(se.root)) && (!se.src || se.src->isglobal)) {
+            continue;
+        }
+        auto e = se;
+        if (has_be) {
+            auto &b = rec->bodyevents[i - rec->eventstart];
             e.container = b.container;
             e.root = b.root;
             e.src = b.src;
@@ -2902,13 +2929,17 @@ inline bool TypeCheck::RefsBesideTail(TypeExpr *t) {
 // without one never refers into the array (§5.1). A reference to a whole
 // resizable value is the path to it, which no array's elements hold (§3.3).
 inline bool TypeCheck::CanHoldViewInto(TypeExpr *t, TypeExpr *arr) {
-    vector<TypeExpr *> ps;
-    ReachedThroughRefs(t, ps);
-    for (auto pt : ps) {
-        if (ClassOf(pt) == SC_RESIZABLE) continue;
-        if (!arr || CanContain(arr, pt) || (IsU8(pt) && Viewable(arr))) return true;
-    }
-    return false;
+    auto walk = [&]() {
+        vector<TypeExpr *> ps;
+        ReachedThroughRefs(t, ps);
+        for (auto pt : ps) {
+            if (ClassOf(pt) == SC_RESIZABLE) continue;
+            if (!arr || CanContain(arr, pt) || (IsU8(pt) && Viewable(arr))) return true;
+        }
+        return false;
+    };
+    if (t && arr) return StableTypeQuery(canholdviewinto, t, arr, walk);
+    return walk();
 }
 
 // Whether what a shrink of storage of type t frees is a grow-only array's:
@@ -3011,7 +3042,7 @@ inline void TypeCheck::NoteRootEvent(VarDef *root, P param, X external) {
 inline void TypeCheck::NoteShrink(VarDef *root, TypeExpr *bound, ShrinkBalance balance) {
     auto note = [&](auto &bounds, auto key) {
         for (auto &b : bounds)
-            if (b.key == key && TypeEq(b.type, bound)) {
+            if (b.key == key && (b.type == bound || TypeEq(b.type, bound))) {
                 b.balance = std::max(b.balance, balance);
                 return;
             }
@@ -3065,7 +3096,7 @@ inline void TypeCheck::NoteShrinkOrder(VarDef *root, TypeExpr *bound) {
         }
         for (auto &e : s->record.shrinkorders) {
             if (e.param != param || e.external != external || !e.bound != !bound ||
-                (bound && !TypeEq(e.bound, bound)))
+                (bound && e.bound != bound && !TypeEq(e.bound, bound)))
                 continue;
             e.before = std::max(e.before, o.before);
             erase_if(e.kills, [&](const pair<int, string> &k) {
@@ -3085,7 +3116,7 @@ inline void TypeCheck::ShrinkGrowShrink(Node *at, const string &op, VarDef *root
     if (!root) return;
     if (deferbodies) NoteDeferShrink(root, bound, false);
     CheckShrinkHolders(at, op, root, what, bound, liveness);
-    NoteLiveViews(at, cat("cannot ", op), root, what, false, bound, liveness);
+    NoteLiveViews(at, op, root, what, false, bound, liveness);
     NoteShrink(root, bound, balance);
 }
 
@@ -3343,7 +3374,8 @@ inline void TypeCheck::NoteLiveViews(Node *at, const string &prefix, VarDef *roo
                             .byteview = w.p.byteview, .growonly = growonly, .name = name,
                             .contents = w.contents, .inplace = w.inplace };
             if (!NoteLiveShrink(ls, current))
-                Error(at, cat(prefix, " while ", name, " is still used: it may refer into ", what,
+                Error(at, cat("cannot ", prefix, growonly ? cat(" ", what) : string(),
+                              " while ", name, " is still used: it may refer into ", what,
                               growonly ? " (§5.1)" : " (§5.2)"));
         }
     };
@@ -3853,10 +3885,24 @@ inline void TypeCheck::ApplyCalleeShrinks(Node *at, FnSpec *spec, vector<Val> &a
     };
     // All hits are judged at this call site, with the same later code.
     UsedAfterCache cache;
+    string what_shrinks, what_may;
+    vector<tuple<VarDef *, bool, string, string>> op_cache;
     auto apply = [&](const Hit &h, ShrinkBalance judged) {
         auto liveness = hits.size() > 1 ? &cache : nullptr;
-        auto what = cat("call ", name, ", which ", h.how);
-        auto op = cat(what, " ", h.root->name);
+        bool is_exact_how = h.how[0] == 's';
+        string &what = is_exact_how ? what_shrinks : what_may;
+        if (what.empty()) what = cat("call ", name, ", which ", h.how);
+        string *opp = nullptr, *rnp = nullptr;
+        for (auto &[r, eh, o, rn] : op_cache)
+            if (r == h.root && eh == is_exact_how) { opp = &o; rnp = &rn; break; }
+        if (!opp) {
+            op_cache.emplace_back(h.root, is_exact_how, cat(what, " ", h.root->name),
+                                  string(h.root->name));
+            opp = &get<2>(op_cache.back());
+            rnp = &get<3>(op_cache.back());
+        }
+        const string &op = *opp;
+        const string &rname = *rnp;
         if (h.growonly) {
             // The callee's shrink is judged as it stood in its body: against
             // the stores the call replays from class events made before it,
@@ -3875,10 +3921,10 @@ inline void TypeCheck::ApplyCalleeShrinks(Node *at, FnSpec *spec, vector<Val> &a
                 callorder = { storesbase, &origins, h.order->before, &classorigins, classbase };
                 for (auto &[p, path] : h.order->kills) argkill(p, path);
             }
-            GrowOnlyShrinkAt(at, what, h.root, string(h.root->name), h.bound, h.arr,
+            GrowOnlyShrinkAt(at, what, h.root, rname, h.bound, h.arr,
                              h.viaclass, liveness);
         } else if (judged == SB_UNBALANCED) {
-            ShrinkGrowShrink(at, op, h.root, string(h.root->name), h.bound, SB_UNBALANCED, liveness);
+            ShrinkGrowShrink(at, op, h.root, rname, h.bound, SB_UNBALANCED, liveness);
         } else {
             NoteShrink(h.root, h.bound, judged);
         }
@@ -3892,11 +3938,23 @@ inline void TypeCheck::ApplyCalleeShrinks(Node *at, FnSpec *spec, vector<Val> &a
                       ShrinkBalance balance, const FnRecord::ShrinkOrder *order,
                       bool classbound = false) {
         auto growonly = arr ? GrowOnlyTail(arr) : IsGrowOnlyRootVar(roots.Root());
-        for (auto &t : ShrinkTargets(roots, arr, false, classbound && growonly))
-            hits.push_back({ t.root, t.bound ? arr : nullptr, arr, growonly,
-                             growonly ? SB_UNBALANCED : balance,
-                             roots.Exact() && t.root == roots.Root() ? how : "may shrink",
-                             order, t.viaclass });
+        for (auto &t : ShrinkTargets(roots, arr, false, classbound && growonly)) {
+            auto hbound = t.bound ? arr : nullptr;
+            auto hbal = growonly ? SB_UNBALANCED : balance;
+            auto hhow = roots.Exact() && t.root == roots.Root() ? how : "may shrink";
+            auto merged = false;
+            for (auto &e : hits) {
+                if (e.root == t.root && e.bound == hbound && e.arr == arr &&
+                    e.growonly == growonly && e.order == order && e.viaclass == t.viaclass) {
+                    e.balance = std::max(e.balance, hbal);
+                    if (strcmp(hhow, "shrinks") == 0) e.how = hhow;
+                    merged = true;
+                    break;
+                }
+            }
+            if (!merged)
+                hits.push_back({ t.root, hbound, arr, growonly, hbal, hhow, order, t.viaclass });
+        }
     };
     {
         struct Restore {
@@ -3925,6 +3983,22 @@ inline void TypeCheck::ApplyCalleeShrinks(Node *at, FnSpec *spec, vector<Val> &a
                 return &o;
         return nullptr;
     };
+    // Pre-filter visible variables once for all ShrinkTargets/RootCandidates calls at this site.
+    vector<VarDef *> vis_res;
+    struct VisGuard {
+        vector<VarDef *> *&slot;
+        vector<VarDef *> *prev;
+        ~VisGuard() { slot = prev; }
+    } visg { visible_resizable_override, visible_resizable_override };
+    if (!rec->shrinkparambounds.empty() || !rec->shrinkexternalbounds.empty() ||
+        !rec->shrinkparams.empty() || !rec->shrinkexternals.empty()) {
+        VisibleVars([&](VarDef *v) {
+            if (!v->isglobal && v->type &&
+                (IsRefOrSlice(v->type) || v->isparam || ClassOf(v->type) != SC_FIXED))
+                vis_res.push_back(v);
+        });
+        visible_resizable_override = &vis_res;
+    }
     for (size_t i = 0; i < argvals.size() && i < spec->argtypes.size(); i++) {
         auto vi = (int)(spec->params.size() + i);
         if (auto view = rec->shrinkparams.find(vi); view != rec->shrinkparams.end())
@@ -3954,6 +4028,21 @@ inline void TypeCheck::ApplyCalleeShrinks(Node *at, FnSpec *spec, vector<Val> &a
     // An array only reached through the references an argument holds or
     // points at: any of its type that the argument's roots, or its contents'
     // for a by-value holder, bound.
+    struct ParamBoundInfo {
+        bool ready = false;
+        bool heldok = false;
+        VarDef *holder = nullptr;
+        Roots weakened;
+        Roots held;
+    };
+    vector<ParamBoundInfo> pbinfo;
+    auto own = CurRealFrame().spec;
+    auto ownclass = [&](VarDef *r) {
+        return own && IsClassRoot(r) &&
+               find(own->classroots.begin(), own->classroots.end(), r) !=
+                   own->classroots.end();
+    };
+    if (!rec->shrinkparambounds.empty()) pbinfo.resize(argvals.size());
     for (auto &b : rec->shrinkparambounds) {
         if (b.key >= (int)spec->params.size()) {
             auto p = b.key - spec->params.size();
@@ -3966,40 +4055,29 @@ inline void TypeCheck::ApplyCalleeShrinks(Node *at, FnSpec *spec, vector<Val> &a
             continue;
         }
         if (b.key >= (int)argvals.size()) continue;
-        auto pt = spec->argtypes[b.key];
-        auto roots = ClassArgRoots(pt, argvals[b.key]);
-        roots.Weaken();
-        // Through a reference or slice naming one local holder exactly, the
-        // references are those its record says it holds (HeldAt), the
-        // callee's own stores there among them by now (ApplyCalleeStores): a
-        // variable one names exactly is the array where its storage holds one
-        // and its references lead to none, leads to none where neither may
-        // be, and otherwise only bounds the array, as any other root does. A
-        // parameter's class of this activation that only bounds one bounds
-        // the array as what the storage behind the class leads to, which the
-        // class's bound records for the callers (ShrinkTargets'
-        // `classbound`). A reference the holder's own root only bounds was
-        // derived from what the holder holds, which its other entries say,
-        // unless it points into the holder's own storage, the array where
-        // that can hold one. Where it holds anything else -- a reference into
-        // a class's storage, whose candidates name it best -- the argument
-        // bounds the array.
-        auto own = CurRealFrame().spec;
-        auto ownclass = [&](VarDef *r) {
-            return own && IsClassRoot(r) &&
-                   find(own->classroots.begin(), own->classroots.end(), r) !=
-                       own->classroots.end();
-        };
-        auto holder = IsRefOrSlice(pt) ? HolderSource(argvals[b.key]) : nullptr;
-        if (holder && (!holder->type || holder->isglobal || IsRefOrSlice(holder->type)))
-            holder = nullptr;
-        auto held = holder ? HeldAt(argvals[b.key]) : Roots {};
-        if (!held.None() && !held.unknown && held.All([&](const RootAlt &a) {
-                return a.exact ? a.root && a.root->type && !IsRefOrSlice(a.root->type)
-                               : ownclass(a.root) || a.root == holder;
-            })) {
-            roots.Clear();
-            for (auto a : held.alts) {
+        auto &pi = pbinfo[b.key];
+        if (!pi.ready) {
+            pi.ready = true;
+            auto pt = spec->argtypes[b.key];
+            pi.weakened = ClassArgRoots(pt, argvals[b.key]);
+            pi.weakened.Weaken();
+            auto holder = IsRefOrSlice(pt) ? HolderSource(argvals[b.key]) : nullptr;
+            if (holder && (!holder->type || holder->isglobal || IsRefOrSlice(holder->type)))
+                holder = nullptr;
+            pi.holder = holder;
+            if (holder) {
+                pi.held = HeldAt(argvals[b.key]);
+                pi.heldok = !pi.held.None() && !pi.held.unknown &&
+                            pi.held.All([&](const RootAlt &a) {
+                                return a.exact ? a.root && a.root->type && !IsRefOrSlice(a.root->type)
+                                               : ownclass(a.root) || a.root == holder;
+                            });
+            }
+        }
+        if (pi.heldok) {
+            Roots roots;
+            auto holder = pi.holder;
+            for (auto a : pi.held.alts) {
                 a.from = nullptr;
                 a.classread = false;
                 if (!a.exact && ownclass(a.root)) {
@@ -4019,8 +4097,10 @@ inline void TypeCheck::ApplyCalleeShrinks(Node *at, FnSpec *spec, vector<Val> &a
                 a.exact = !leads && CanContain(rt, b.type);
                 roots.Add(a);
             }
+            shrink(roots, b.type, "may shrink", b.balance, orderof(b.key, nullptr, b.type), true);
+        } else {
+            shrink(pi.weakened, b.type, "may shrink", b.balance, orderof(b.key, nullptr, b.type), true);
         }
-        shrink(roots, b.type, "may shrink", b.balance, orderof(b.key, nullptr, b.type), true);
     }
     for (auto &[vd, balance] : rec->shrinkexternals) {
         auto storage = vd->componentbase
@@ -4051,7 +4131,31 @@ inline void TypeCheck::ApplyCalleeShrinks(Node *at, FnSpec *spec, vector<Val> &a
         }
         return judged;
     };
-    for (auto &h : hits) apply(h, judge(h));
+    if (!hits.empty()) {
+        flat_map<VarDef *, bool> ua_cache;
+        vector<VarDef *> scan_vars;
+        ShrinkScanVars([&](VarDef *v) {
+            if (v->type && (IsRefOrSlice(v->type) || HoldsPlainRef(v->type)))
+                scan_vars.push_back(v);
+        });
+        vector<Held> held_list;
+        HeldOperands([&](const Held &h) { held_list.push_back(h); });
+        struct ApplyGuard {
+            TypeCheck &tc;
+            flat_map<VarDef *, bool> *prev_ua;
+            vector<VarDef *> *prev_sv;
+            vector<Held> *prev_h;
+            ~ApplyGuard() {
+                tc.usedafter_cache = prev_ua;
+                tc.shrink_vars_override = prev_sv;
+                tc.held_override = prev_h;
+            }
+        } ag { *this, usedafter_cache, shrink_vars_override, held_override };
+        usedafter_cache = &ua_cache;
+        shrink_vars_override = &scan_vars;
+        held_override = &held_list;
+        for (auto &h : hits) apply(h, judge(h));
+    }
     ApplyCalleeLiveShrinks(at, spec, argvals, name);
 }
 
@@ -4127,6 +4231,20 @@ inline TypeCheck::Alias TypeCheck::MayAliasRoots(VarDef *a, bool aexact, VarDef 
 inline TypeExpr *TypeCheck::SoleResizableIn(TypeExpr *t) {
     if (!t || ClassOf(t) != SC_RESIZABLE) return nullptr;
     if (t->kind == TY_ARRAY) return t;
+    if (!typesbuilding && stabletypes.Ready(t)) {
+        if (auto *known = soleresizable_cache.find(t)) return *known;
+        TypeExpr *arr = nullptr;
+        auto mixed = AnyField(t, [&](TypeExpr *ft) {
+            if (ClassOf(ft) != SC_RESIZABLE) return false;
+            auto a = SoleResizableIn(ft);
+            if (!a || (arr && !TypeEq(a, arr))) return true;
+            arr = a;
+            return false;
+        });
+        auto res = mixed ? nullptr : arr;
+        soleresizable_cache[t] = res;
+        return res;
+    }
     TypeExpr *arr = nullptr;
     auto mixed = AnyField(t, [&](TypeExpr *ft) {
         if (ClassOf(ft) != SC_RESIZABLE) return false;
@@ -4142,13 +4260,14 @@ inline void TypeCheck::NoteGrow(Node *at, const Roots &roots, const string &what
     auto arr = SoleResizableIn(t);
     auto note = [&](vector<TypeExpr *> &types) {
         for (auto u : types)
-            if (!u == !arr && (!u || TypeEq(u, arr))) return;
+            if (u == arr || (!u == !arr && (!u || TypeEq(u, arr)))) return;
         types.push_back(arr);
     };
     for (auto &a : roots.alts) {
         auto root = a.root;
         if (!root || IsTemp(root)) continue;
-        cur.growlog.push_back({ at, root, a.exact, what, false, arr });
+        if (cur.growlog_depth > 0)
+            cur.growlog.push_back({ at, root, a.exact, what, false, arr });
         NoteRootEvent(root, [&](FnSpec *s, int i) { note(s->record.growparams[i]); },
                       [&](FnSpec *s, VarDef *r) { note(s->record.growexternals[r]); });
     }
@@ -4159,7 +4278,7 @@ inline void TypeCheck::NoteGrow(Node *at, const Roots &roots, const string &what
 // would be freed under it (CheckGrowsSince).
 inline void TypeCheck::NoteShrinkEvent(Node *at, VarDef *root, TypeExpr *bound,
                                        const string &what, TypeExpr *t) {
-    if (!root || IsTemp(root)) return;
+    if (!root || IsTemp(root) || cur.growlog_depth <= 0) return;
     cur.growlog.push_back({ at, root, !bound, what, true, SoleResizableIn(t) });
 }
 

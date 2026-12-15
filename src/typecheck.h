@@ -109,7 +109,20 @@ struct TypeCheck {
     // RootCandidates asks them of every variable in scope and every global,
     // at each store and shrink it judges.
     using TypePairCache = flat_map<pair<TypeExpr *, TypeExpr *>, bool>;
-    TypePairCache cancontain, reachesthrough;
+    using TypeUnaryCache = flat_map<TypeExpr *, bool>;
+    TypePairCache cancontain, reachesthrough, mayholdvalue, canholdviewinto, growshrinkcontains;
+    TypeUnaryCache holdsplainref_cache, containsgrowshrink_cache, growonlytail_cache;
+    flat_map<TypeExpr *, vector<TypeExpr *>> reachedthrough_cache;
+    flat_map<TypeExpr *, TypeExpr *> soleresizable_cache;
+    bool globalscache_ready = false;
+    bool global_has_unchecked = false;
+    vector<VarDef *> global_nonrefs;
+    vector<VarDef *> global_refs;
+    vector<VarDef *> global_root_owners;
+    flat_map<TypeExpr *, vector<VarDef *>> global_nonref_cands;
+    flat_map<VarDef *, bool> *usedafter_cache = nullptr;
+    vector<VarDef *> *shrink_vars_override = nullptr;
+    vector<VarDef *> *visible_resizable_override = nullptr;
     bool library = false;   // Built for a C host (--header): fn main() is optional.
     bool nomain = false;    // Checking only: a file without fn main() is checked on its own.
 
@@ -482,6 +495,7 @@ struct TypeCheck {
     template<typename F> void HoldAs(Node *n, const Val &v, HoldKind kind, Node *parent,
                                      const char *render, F f);
     template<typename F> void HoldForSequence(ForLoop *fl, const Val &v, F f);
+    vector<Held> *held_override = nullptr;
     template<typename F> void HeldOperands(F f);
     template<typename F> void LaterOperands(F f);
     template<typename F> void AfterHead(Node *n, Node *next, F f);
@@ -1893,9 +1907,13 @@ struct TypeCheck {
 
     template<typename F> bool StableTypeQuery(TypePairCache &cache, TypeExpr *t, TypeExpr *of,
                                               F walk);
+    template<typename F> bool StableTypeUnary(TypeUnaryCache &cache, TypeExpr *t, F walk);
+    bool HoldsPlainRefWalk(TypeExpr *t);
+    bool ContainsGrowShrinkWalk(TypeExpr *t);
     bool CanContain(TypeExpr *t, TypeExpr *of);
     bool CanContainWalk(TypeExpr *t, TypeExpr *of);
     bool MayHoldValueOf(TypeExpr *t, TypeExpr *of);
+    bool MayHoldValueOfWalk(TypeExpr *t, TypeExpr *of);
     bool LinksInto(TypeExpr *t, TypeExpr *in, TypeExpr *skip = nullptr);
     void NoLimitedLinkDrop(Node *n, TypeExpr *from, TypeExpr *to);
     bool MaySameType(TypeExpr *a, TypeExpr *b);
@@ -3141,6 +3159,7 @@ struct TypeCheck {
         // is checked against those logged while its expression ran
         // (CheckGrowsSince).
         vector<GrowEvent> growlog;
+        int growlog_depth = 0;
         // The parts of holders emptied on every path here (Kill), part of
         // the flow state, which a branch joins and a loop's head takes.
         vector<Kill> kills;
@@ -3422,7 +3441,17 @@ struct TypeCheck {
     // error ends the root it is in, and costs the program the diagnostics of
     // the code that root reached after it; the rest is checked as if the
     // root had completed.
+    // Timing/profile counters when GOOSE_TIMINGS is set.
+    bool timings_enabled = getenv("GOOSE_TIMINGS") != nullptr;
+    double cycle_rerun_ms = 0.0;
+    size_t body_checks_total = 0;
+    size_t body_checks_cycle_rerun = 0;
+    size_t cycle_rounds_total = 0;
+
     void CheckRoots() {
+        auto tnow = []() { return chrono::steady_clock::now(); };
+        auto ms = [](auto a, auto b) { return chrono::duration<double, milli>(b - a).count(); };
+        auto t_start = tnow();
         for (auto g : ast.globals) {
             if (CheckRoot([&] { CheckVarDecl(g, true); })) {
                 for (auto d : g->defs) d->assigned = d->maybeassigned = true;
@@ -3435,12 +3464,31 @@ struct TypeCheck {
         globalsdone = true;
         CheckRoot([&] { SettlePending(); });
         ValidateNamedComponents();
+        global_nonrefs.clear();
+        global_refs.clear();
+        global_root_owners.clear();
+        global_has_unchecked = false;
+        for (auto g : ast.globals)
+            for (auto gd : g->defs) {
+                if (!gd->type) {
+                    if (!(g->type && IsRefOrSlice(g->type))) global_has_unchecked = true;
+                    continue;
+                }
+                if (IsRefOrSlice(gd->type)) global_refs.push_back(gd);
+                else {
+                    global_nonrefs.push_back(gd);
+                    if (gd->type->kind == TY_STRUCT && gd->type->struc->st->isroot)
+                        global_root_owners.push_back(gd);
+                }
+            }
+        globalscache_ready = true;
         // Concrete ones only; a pointee still spelled with a type parameter
         // gets here again once a specialization substitutes it.
         for (auto t : ast.alltypes) {
             if (t->kind == TY_REF && t->ref->pool && !HasGenerics(t->ref->sub)) ValidatePool(t);
             if (IsIndexT(t)) ValidateIndexType(t);
         }
+        auto t_globals = tnow();
         auto mainsf = ast.MainFunction();
         if (!mainsf && !library && !(nomain && !ast.DeclaresMain()))
             throw CompileError { "program needs exactly one global fn main()" };
@@ -3455,12 +3503,14 @@ struct TypeCheck {
                 CheckSpecBody(mainspec, nullptr, mainsf->line);
             });
         }
+        auto t_main = tnow();
         // Thread entry points compile as separate programs (§11.2); check any
         // that no spawn reached.
         for (size_t i = 0; i < ast.functions.size(); i++) {
             auto sf = ast.functions[i];
             if (sf->isthread) CheckRoot([&] { EnsureThreadSpec(sf, sf->line); });
         }
+        auto t_threads = tnow();
         // NOTE: in this compilation model, code no call reaches would never be
         // typechecked at all. That is right for generic functions (they need a
         // caller's types), but silently skipping plain dead code makes for a
@@ -3474,6 +3524,7 @@ struct TypeCheck {
             auto sf = ast.functions[i];
             CheckRoot([&] { CheckUnreached(sf); });
         }
+        auto t_unreached = tnow();
         auto exportcount = 0;
         for (auto sf : ast.functions) {
             if (!sf->isexport) continue;
@@ -3499,6 +3550,17 @@ struct TypeCheck {
         CheckRoot([&] { ReportUnsentQueues(); });
         CheckRoot([&] { CheckDefers(); });
         if (ast.exemplars) CheckExemplars();
+        auto t_end = tnow();
+        if (timings_enabled) {
+            fprintf(stderr,
+                    "[timing] tc.globals=%.1fms tc.main=%.1fms tc.threads=%.1fms "
+                    "tc.unreached=%.1fms tc.fixups=%.1fms | body_checks=%zu "
+                    "(cycle_reruns=%zu rounds=%zu cycle_rerun_ms=%.1fms) specs=%zu\n",
+                    ms(t_start, t_globals), ms(t_globals, t_main), ms(t_main, t_threads),
+                    ms(t_threads, t_unreached), ms(t_unreached, t_end),
+                    body_checks_total, body_checks_cycle_rerun, cycle_rounds_total,
+                    cycle_rerun_ms, ast.fnspecs.size());
+        }
     }
 
     // Two parameter classes of one activation are one array where some

@@ -41,13 +41,18 @@ inline void TypeCheck::PopScope() {
 // resizable, §3.3). An enum's payloads are left out: a resizable ADT's are
 // never bound by reference (§8.1), so no reference reaches into one.
 inline bool TypeCheck::ContainsGrowShrink(TypeExpr *t) {
+    if (!t) return false;
     switch (t->kind) {
         case TY_ARRAY: return t->arr->akind == A_GROWSHRINK;
         case TY_STRUCT: case TY_VARIANT:
-            if (ClassOf(t) == SC_ROOT) return false; // Components own their arrays separately.
-            return AnyField(t, [&](TypeExpr *ft) { return ContainsGrowShrink(ft); });
+            return StableTypeUnary(containsgrowshrink_cache, t, [&]() { return ContainsGrowShrinkWalk(t); });
         default: return false;
     }
+}
+
+inline bool TypeCheck::ContainsGrowShrinkWalk(TypeExpr *t) {
+    if (ClassOf(t) == SC_ROOT) return false; // Components own their arrays separately.
+    return AnyField(t, [&](TypeExpr *ft) { return ContainsGrowShrink(ft); });
 }
 
 // The resizable array a value of type t holds: t itself, or the tail of a
@@ -85,11 +90,15 @@ inline void TypeCheck::GrowShrinkElems(TypeExpr *t, vector<TypeExpr *> &out) {
 // by value: the storage a reference to `of` rooted at that value could
 // point into and a shrink could then reuse.
 inline bool TypeCheck::GrowShrinkContains(TypeExpr *t, TypeExpr *of) {
-    vector<TypeExpr *> elems;
-    GrowShrinkElems(t, elems);
-    for (auto e : elems)
-        if (CanContain(e, of)) return true;
-    return false;
+    auto walk = [&]() {
+        vector<TypeExpr *> elems;
+        GrowShrinkElems(t, elems);
+        for (auto e : elems)
+            if (CanContain(e, of)) return true;
+        return false;
+    };
+    if (t && of) return StableTypeQuery(growshrinkcontains, t, of, walk);
+    return walk();
 }
 
 // Whether a reference to `of` rooted at r may point into a grow-shrink
@@ -3114,6 +3123,12 @@ inline Val TypeCheck::CheckAssignedValue(Assign *a, TypeExpr *target, TypeExpr *
     }
     SlotScope ss(*this, true);
     auto base = cur.growlog.size();
+    struct Watch {
+        int &d;
+        bool on;
+        Watch(int &d_, bool on_) : d(d_), on(on_) { if (on) d++; }
+        ~Watch() { if (on) d--; }
+    } gw(cur.growlog_depth, arr && !built.None());
     auto v = CheckValueAt(a->rhs, target, dest);
     if (arr && !built.None()) {
         CheckGrowsSince(base, built, cat("the value assigned to ", ExprStr(a->lval)), target);

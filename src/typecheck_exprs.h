@@ -606,6 +606,10 @@ template<typename F> void TypeCheck::HoldForSequence(ForLoop *fl, const Val &v, 
 // in place (`cur.renderwalks`), which an overload of a part runs in the
 // middle of rendering.
 template<typename F> void TypeCheck::HeldOperands(F f) {
+    if (held_override) {
+        for (auto &h : *held_override) f(h);
+        return;
+    }
     for (auto &e : cur.nodepath) {
         auto own = e.discovering || (&e == &cur.nodepath.back() && Is<Call>(e.node));
         auto i = 0;
@@ -3536,6 +3540,15 @@ inline bool TypeCheck::UsedAfter(VarDef *v) {
     // Components have no source identifier of their own. A later use of
     // their owner conservatively keeps the component's stored views live.
     if (v->componentowner && v->type) v = v->componentowner;
+    if (usedafter_cache && v) {
+        if (auto *hit = usedafter_cache->find(v)) return *hit;
+        auto saved = usedafter_cache;
+        usedafter_cache = nullptr;
+        auto res = UsedAfter(v);
+        usedafter_cache = saved;
+        (*usedafter_cache)[v] = res;
+        return res;
+    }
     optional<vector<SFunction *>> functions;
     set<SFunction *> seen;
     auto vframe = FrameOfScope(Depth(v) - 1);

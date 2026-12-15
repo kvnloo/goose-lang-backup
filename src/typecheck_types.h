@@ -464,6 +464,17 @@ inline bool TypeCheck::HoldsIndexT(TypeExpr *t, bool growonly) {
 // `in pool` one into its named global pool, so a structure linked only by
 // those (a node pool) can never hold a reference into some other local.
 inline bool TypeCheck::HoldsPlainRef(TypeExpr *t) {
+    if (!t) return false;
+    switch (t->kind) {
+        case TY_REF: return t->ref->lenstorage < 0;
+        case TY_SLICE: return true;
+        case TY_STRUCT: case TY_ENUM: case TY_VARIANT: case TY_ARRAY:
+            return StableTypeUnary(holdsplainref_cache, t, [&]() { return HoldsPlainRefWalk(t); });
+        default: return false;
+    }
+}
+
+inline bool TypeCheck::HoldsPlainRefWalk(TypeExpr *t) {
     switch (t->kind) {
         case TY_REF: return t->ref->lenstorage < 0;
         case TY_SLICE: return true;
@@ -1312,6 +1323,17 @@ template<typename F> bool TypeCheck::StableTypeQuery(TypePairCache &cache, TypeE
 // relative reference is not the plain reference a load yields, so the stored
 // type matches too. Only the types holding others are worth remembering an
 // answer for.
+template<typename F> bool TypeCheck::StableTypeUnary(TypeUnaryCache &cache, TypeExpr *t, F walk) {
+    if (auto known = cache.find(t)) {
+        assert(*known == walk());
+        return *known;
+    }
+    if (typesbuilding || !stabletypes.Ready(t)) return walk();
+    auto r = walk();
+    cache[t] = r;
+    return r;
+}
+
 inline bool TypeCheck::CanContain(TypeExpr *t, TypeExpr *of) {
     if (!t) return false;
     switch (t->kind) {
@@ -1342,6 +1364,15 @@ inline bool TypeCheck::CanContainWalk(TypeExpr *t, TypeExpr *of) {
 // of t by value may be an `of` (MaySameType), so a `const` pointee or a
 // loaded field type never makes two such types miss.
 inline bool TypeCheck::MayHoldValueOf(TypeExpr *t, TypeExpr *of) {
+    if (!t) return false;
+    switch (t->kind) {
+        case TY_STRUCT: case TY_ENUM: case TY_VARIANT: case TY_ARRAY:
+            return StableTypeQuery(mayholdvalue, t, of, [&]() { return MayHoldValueOfWalk(t, of); });
+        default: return MayHoldValueOfWalk(t, of);
+    }
+}
+
+inline bool TypeCheck::MayHoldValueOfWalk(TypeExpr *t, TypeExpr *of) {
     if (MaySameType(t, of)) return true;
     if (t->kind == TY_ARRAY) return MayHoldValueOf(t->arr->sub, of);
     return AnyField(t, [&](TypeExpr *ft) { return MayHoldValueOf(ft, of); });
@@ -1439,6 +1470,20 @@ inline void TypeCheck::VisibleVars(const function<void(VarDef *)> &f) {
 // those of the function running it, which the body cannot name but runs in
 // the middle of (§7.6), with that function's lexical parents in turn.
 inline void TypeCheck::ShrinkScanVars(const function<void(VarDef *)> &f) {
+    if (shrink_vars_override) {
+        for (auto v : *shrink_vars_override) f(v);
+        return;
+    }
+    if (!frames.empty()) {
+        auto &top = frames.back();
+        if (!top.isfunval && !top.isdefault && top.lexframe < 0 &&
+            (!top.spec || top.spec->fnvals.empty())) {
+            for (auto i = (int)vars.size() - 1; i >= top.varbase; i--) f(vars[i]);
+            if (frames.size() > 1)
+                for (auto i = frames[1].varbase - 1; i >= frames[0].varbase; i--) f(vars[i]);
+            return;
+        }
+    }
     vector<bool> seen(frames.size(), false);
     for (auto fi = (int)frames.size() - 1; fi >= 0; fi--) {
         LexicalVars(fi, &seen, f);
@@ -1457,6 +1502,36 @@ inline bool TypeCheck::StaticCanContain(TypeExpr *of) {
 // The types of the storage a value of type t leads to through the plain
 // references and slices it holds, at any remove, each once.
 inline void TypeCheck::ReachedThroughRefs(TypeExpr *t, vector<TypeExpr *> &out) {
+    if (t && !typesbuilding && stabletypes.Ready(t)) {
+        auto *cached = reachedthrough_cache.find(t);
+        if (!cached) {
+            vector<TypeExpr *> computed;
+            vector<TypeExpr *> work;
+            RefPointees(t, work);
+            while (!work.empty()) {
+                auto p = work.back();
+                work.pop_back();
+                auto again = false;
+                for (auto s : computed) again = again || TypeEq(s, p);
+                if (again) continue;
+                computed.push_back(p);
+                RefPointees(p, work);
+            }
+            auto &slot = reachedthrough_cache[t];
+            slot = std::move(computed);
+            cached = &slot;
+        }
+        if (out.empty()) {
+            out = *cached;
+        } else {
+            for (auto p : *cached) {
+                auto again = false;
+                for (auto s : out) again = again || TypeEq(s, p);
+                if (!again) out.push_back(p);
+            }
+        }
+        return;
+    }
     vector<TypeExpr *> work;
     RefPointees(t, work);
     while (!work.empty()) {
@@ -1534,14 +1609,35 @@ inline Roots TypeCheck::RootCandidates(TypeExpr *of, int d, bool globalsonly, bo
             beyond(v, v->type, rd);
         }
     };
-    if (!globalsonly) VisibleVars([&](VarDef *v) { if (!v->isglobal) consider(v, d); });
-    auto unchecked = false;
-    for (auto g : ast.globals)
-        for (auto gd : g->defs) {
-            consider(gd, 0);
-            for (auto c : gd->components) if (c) consider(c, 0);
-            unchecked = unchecked || (!gd->type && !(g->type && IsRefOrSlice(g->type)));
+    if (!globalsonly) {
+        if (visible_resizable_override && of && ClassOf(of) != SC_FIXED) {
+            for (auto v : *visible_resizable_override) consider(v, d);
+        } else {
+            VisibleVars([&](VarDef *v) { if (!v->isglobal) consider(v, d); });
         }
+    }
+    auto unchecked = false;
+    if (globalscache_ready && of) {
+        unchecked = global_has_unchecked;
+        auto *cached = global_nonref_cands.find(of);
+        if (!cached) {
+            auto &vec = global_nonref_cands[of];
+            for (auto gd : global_nonrefs)
+                if (CanContain(gd->type, of)) vec.push_back(gd);
+            cached = &vec;
+        }
+        for (auto gd : *cached) out.Add({ gd, true });
+        for (auto gd : global_refs) consider(gd, 0);
+        for (auto gd : global_root_owners)
+            for (auto c : gd->components) if (c) consider(c, 0);
+    } else {
+        for (auto g : ast.globals)
+            for (auto gd : g->defs) {
+                consider(gd, 0);
+                for (auto c : gd->components) if (c) consider(c, 0);
+                unchecked = unchecked || (!gd->type && !(g->type && IsRefOrSlice(g->type)));
+            }
+    }
     // A writable reference or slice is never given static data but a null or an
     // empty slice (§9.5: literals only go into const slots), which point at no
     // storage, so static data does not stand beside a real candidate for one.

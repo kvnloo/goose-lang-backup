@@ -3107,7 +3107,19 @@ inline void TypeCheck::CheckSpecBody(FnSpec *spec, vector<Val> *argvals, Line ca
             m->stale = m != spec;
         }
         cyclerounds.back().changed = false;
+        cycle_rounds_total++;
+        auto tr0 = timings_enabled ? chrono::steady_clock::now() : chrono::steady_clock::time_point {};
+        auto bc0 = body_checks_total;
         CheckSpecBodyOnce(spec, argvals, callline, call);
+        if (timings_enabled) {
+            auto dt = chrono::duration<double, milli>(chrono::steady_clock::now() - tr0).count();
+            cycle_rerun_ms += dt;
+            body_checks_cycle_rerun += (body_checks_total - bc0);
+            if (dt > 50.0)
+                fprintf(stderr, "[timing] cycle round %d of %.*s (%zu members): %.1f ms (%zu checks)\n",
+                        spec->rounds, (int)spec->sf->name.size(), spec->sf->name.data(),
+                        members.size(), dt, body_checks_total - bc0);
+        }
         for (auto &[cls, tc] : threadedclasses) broken -= tc.broken;
         auto outer = cyclerounds.back().changed;
         if (outer && getenv("GOOSE_ROUNDS"))
@@ -3201,6 +3213,7 @@ inline bool TypeCheck::SameRecord(const FnRecord &a, const FnRecord &b, const Fn
 
 inline void TypeCheck::CheckSpecBodyOnce(FnSpec *spec, vector<Val> *argvals, Line callline,
                                          Call *call) {
+    body_checks_total++;
     // In progress from here, so that an error before the body's check, an
     // extern's included, leaves it failed (Checkpoint).
     spec->inprogress = true;

@@ -1668,7 +1668,15 @@ int Main(int argc, char **argv) {
         auto &ast = *astp;
         if (jsondiag) ast.sink = [&](const Diagnostic &d) { found.push_back(d); };
         auto stdlibdirs = StdlibDirs(stdlibdir, exe);
+        const bool timings = getenv("GOOSE_TIMINGS") != nullptr;
+        auto tnow = []() { return chrono::steady_clock::now(); };
+        auto ms = [](auto a, auto b) {
+            return chrono::duration<double, milli>(b - a).count();
+        };
+        auto t0 = tnow();
         ParseProgram(ast, filename, stdlibdirs, DirOf(exe));
+        auto t_parse = tnow();
+        if (timings) fprintf(stderr, "[timing] parse: %.1f ms\n", ms(t0, t_parse));
         // The parser reported what it recovered from as it went; nothing
         // further is asked of a program with a syntax error.
         if (!ast.errors.empty()) return 1;
@@ -1694,7 +1702,10 @@ int Main(int argc, char **argv) {
             if (!WriteFileChecked(dumpfile, dumped))
                 throw CompileError { cat("cannot write dump file: ", dumpfile) };
         }
+        auto t_res0 = tnow();
         ResolveTypeNames(ast);
+        auto t_res1 = tnow();
+        if (timings) fprintf(stderr, "[timing] resolve: %.1f ms\n", ms(t_res0, t_res1));
         // As after the parse, which an unknown type name is part of.
         if (!ast.errors.empty()) return 1;
         // With --stats, printed by every run that gets this far, so that one
@@ -1710,11 +1721,17 @@ int Main(int argc, char **argv) {
             if (stats) fprintf(msgs, "roundtrip ok: %d bytes of dump\n", (int)dumped.size());
         }
         if (parseonly) return 0;
+        auto t_tc0 = tnow();
         TypeCheckProgram(ast, library, nocgen);
+        auto t_tc1 = tnow();
+        if (timings) fprintf(stderr, "[timing] typecheck: %.1f ms\n", ms(t_tc0, t_tc1));
         // The checker reported the errors it went on past, root by root.
         if (!ast.errors.empty()) return 1;
         if (optlevel < 0) optlevel = debuginfo ? 0 : DEFAULTOPTLEVEL;
+        auto t_opt0 = tnow();
         Optimizer opt(ast, optlevel);
+        auto t_opt1 = tnow();
+        if (timings) fprintf(stderr, "[timing] optimize(-O%d): %.1f ms\n", optlevel, ms(t_opt0, t_opt1));
         if (specs) {
             string s;
             opt.DumpSpecs(s);
@@ -1726,6 +1743,7 @@ int Main(int argc, char **argv) {
                 (int)ast.fnspecs.size(), (int)ast.structinsts.size(),
                 (int)ast.enuminsts.size(), optlevel, opt.inlined, opt.basecases,
                 opt.folded, opt.propagated, opt.tailloops, opt.reassociated);
+        auto t_bce0 = tnow();
         BCE bce(ast);
         if (!nobce) {
             bce.RunAll();
@@ -1741,6 +1759,8 @@ int Main(int argc, char **argv) {
                     break;
                 }
         }
+        auto t_bce1 = tnow();
+        if (timings) fprintf(stderr, "[timing] bce: %.1f ms\n", ms(t_bce0, t_bce1));
         // Per-line outcomes, for comparing two builds of the pass.
         if (bcelines)
             for (auto &[where, counts] : bce.lineout)
@@ -1781,8 +1801,11 @@ int Main(int argc, char **argv) {
         for (auto &rf : runtime_files)
             if (string_view(rf.name) == "runtime_ext.h") runtime_ext_text = rf.text;
         auto stackcfg = StackConfigOf(cdefines);
+        auto t_cg0 = tnow();
         CodeGen cg(ast, runtime_ext_text, norfcheck, library, shared,
                    stackcfg.maxstacks, noelide, debuginfo);
+        auto t_cg1 = tnow();
+        if (timings) fprintf(stderr, "[timing] codegen: %.1f ms\n", ms(t_cg0, t_cg1));
         if (stacks) cg.StackReport(msgs, stackcfg);
         // The packages whose native parts the program needs, which a JIT
         // run takes functions from and a build links: its own, when it has
