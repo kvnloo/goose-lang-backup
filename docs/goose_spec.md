@@ -1562,8 +1562,11 @@ iteration of a loop outside which it was declared, or a function called along
 the way. Calls that compute the assigned value also count (§7.5). A
 recursive cycle (§7.8) cannot assign such a `let` declared outside the
 cycle, since all the cycle's activations share it. Fixed arrays require full
-initialization (every slot is indexable); the `[v; n]` fill literal makes
-large ones cheap.
+initialization (every slot is indexable). Only assigning the whole array
+provides it: a store to an element of an unassigned array is a use of that
+array and an error, also in a loop that would store to every element. So is
+reading an element or taking a reference or slice. The `[v; n]` fill literal
+makes large ones cheap.
 
 ### 4.5 Equality and comparison
 
