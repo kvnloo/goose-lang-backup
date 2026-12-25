@@ -2401,7 +2401,8 @@ mantissa rounds as every float result does.
   argument, field or operand gets `(n as f32) * 0.5` in 32 bits), and is an
   `f64` where nothing gives it a type. A variable, parameter, call result or
   explicit `as` commits a type; §7.7 describes the limited case where an
-  `f32` destination chooses a generic call's computation width first.
+  `f32` destination chooses a generic call's computation width first, and
+  §7.6 the constant that a passed block gives.
   A constant part of it is folded at full
   precision and rounds once to the type the whole adapts to, as a constant
   does anywhere: beyond `f32`'s range (about ±3.4e38) to an infinity, as
@@ -3146,7 +3147,14 @@ function's declaration, and a global or function of that name (§11.1). It
 is called as `F(a)`; a member call `a.F()` also names it, and is an error.
 A block's value is checked without the destination **type** that its
 call's value goes to, so it cannot be a `[]` (nor a construct whose
-branches are all `[]`), which would have no element type (§4.2).
+branches are all `[]`), which would have no element type (§4.2). A block's
+value that is an integer or float constant without a committed type (§3.1,
+§6.3), `~c` of one included (§6.1), or a construct whose branches all give
+one (§6.4), stays uncommitted: at each call it adapts as it would if it were
+written there. With `fn narrow<F>() -> u8 { F() }`, `narrow() { ~4 }` is 251 and
+`narrow() { 300 }` is an error. Where nothing gives it a type, as in
+`let x = F();`, it takes its default type. A named function passed instead of
+a block gives a value of the type it returns.
 
 Its receiving storage is supplied independently of that type inference:
 relative links in a fresh result are checked against where it will be
