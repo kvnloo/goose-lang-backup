@@ -1333,11 +1333,21 @@ can rule out a change of kind (§§3.9, 5.2, 5.3). The length is checked as in
 While a value is being built in place in an array, nothing may grow that
 array, neither the expression being built nor a function it calls (§1.3(4)).
 Such a value is an element `push`ed into or allocated in the array that is
-variable-size or holds relative references, a call's array result `append`ed
-to it, an `append`ed array literal of such elements, or the new contents of
-a whole assignment (§4.4). The compiler rejects a growth it cannot show to
-be of a different array. A whole assignment builds its new contents over the
-old ones, so its right-hand side may not use the array at all (§4.4).
+variable-size or holds relative references, an `append`ed array literal of such
+elements, a call's non-fixed array result or a non-fixed `copy` `append`ed to
+it where it is a resizable, or the new contents of a whole assignment of a
+resizable (§4.4). The compiler rejects a growth it cannot show to be of a
+different array.
+
+For such an element or appended run, this covers the whole argument, from its
+start until the array has received the value, and it covers a shrink or an
+assignment of the array as well. So it includes what the argument runs before
+the call or `copy` that gives the value (an earlier statement of a block, the
+condition of an `if`), and after it (a `defer`, §6.6). With `xs: i64[>..]` and
+`fn make() -> i64[>..]`, `xs.append({ xs.pop(); make() })` is an error.
+
+A whole assignment of a resizable builds its new contents over the old ones,
+so its right-hand side may not use the array at all (§4.4).
 
 Literal forms usable in any construction context:
 
@@ -1624,7 +1634,9 @@ indexing or slicing reads; the destination of an assignment. So
 `a[0] = a.pop()` are errors, while `a[0] + a.pop()` reads its left operand
 first and is not. Nor may a value be under construction in the array's
 storage (§1.3): an element that `push` builds in place (§4.3), a literal run
-that `append` builds, or a call's result being appended.
+that `append` builds, or a call's non-fixed result or a non-fixed `copy` being
+appended to a resizable. That holds for the whole argument that gives the
+value (§4.2).
 
 It also rules out any reference or slice variable rooted at the array. This
 includes a `var` reference that the same-depth rebinding rule (§9.2) could
