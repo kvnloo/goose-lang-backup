@@ -603,8 +603,7 @@ inline vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
             // the argument once, then use the ordinary array bounds check
             // (including its unsigned comparison for negative/large indices).
             auto x = GenPure(an[1]);
-            auto i = T();
-            L("int64_t ", i, " = GS_IDX(", x, ", ", lv.lenlv, ", ", LocArgs(ln, AB_INDEX), ");");
+            auto i = Checked("int64_t", IndexCheck(x, lv.lenlv, LocArgs(ln, AB_INDEX)));
             L("*(gs_i64 *)", Top(lv.flstk), " = ", i, ";");
             L(TopW(lv.flstk), " += 8;");
             L(lv.fl, ".len++;");

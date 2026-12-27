@@ -321,6 +321,9 @@ R"GSRT(/* Bounds check as one unsigned compare; the index operand must be side-e
 #define GS_IDX(i, n, f, l) \
     ((uint64_t)(i) < (uint64_t)(n) ? (i) \
                                    : (gs_idxfail((int64_t)(i), (n), (f), (l)), (int64_t)0))
+/* The check of an index on the path to the sequence of a `for`, which the
+   loop runs again with the path. Every other check is a statement of its own. */
+#define GS_IDX_AGAIN(i, n, f, l) GS_IDX(i, n, f, l)
 
 )GSRT"
 R"GSRT(/* Statically unreachable spots (e.g. an ADT tag no variant matches): checked

@@ -1281,25 +1281,41 @@ struct CodeGen {
         ~FillScope() { for (auto n : added) cg.fillvalues.erase(n); }
     };
     string GenPure(Node *n);
-    string DivX(bool div, IntStorage s, const string &l, const string &r, Line line);
+    // Every check a release build needs is a C statement of its own, printed
+    // where the program's order makes it due (implementation.md §3.15): one
+    // kept in the text of an expression would run only where that text ends
+    // up, after statements that rely on it. In scalar code these two print
+    // those of an index, a conversion to an index type and a division, whose
+    // checked value is part of an expression; the others are `if (...)
+    // gs_abort(...)` where they are made. The first is for a check that is
+    // all there is to do, the second gives the name of the C variable its
+    // value is in.
+    void Check(const string &x) { L("(void)", x, ";"); }
+    string Checked(const string &ct, const string &x);
+    static string IndexCheck(const string &i, const string &len, const string &loc,
+                             bool again = false);
+    string DivX(bool div, IntStorage s, const string &l, const string &r, Line line,
+                bool arm = false);
     static string DivQ(const string &ct, const string &q, const string &divisor);
     string ArithX(TType op, TypeExpr *t, const string &l, const string &r, Line line,
-                  bool nonneg = false, string lx = "", string rx = "");
+                  bool nonneg = false, string lx = "", string rx = "", bool arm = false);
     string IndexNullX(TypeExpr *t);
     void EmitIndexOptLimits(string &out);
     string IndexTypeCheck(const string &x, TypeExpr *t, Line ln);
     static string IntStr(int64_t v);
     static string FltStr(double v, bool f32);
-    Loc IndexLoc(Loc lv, Node *idxnode, Line ln, bool nobc);
+    Loc IndexLoc(Loc lv, Node *idxnode, Line ln, bool nobc, bool again);
     Index *LeadingCheck(Node *arm);
     bool SamePath(Node *a, Node *b);
     bool SameCheck(Index *a, Index *b);
     void EmitHoistedCheck(Index *ta, Index *ea, const string &c);
-    Loc GenLoc(Node *n);
+    // `again`: the location's text is spelled into a loop, which evaluates it
+    // again on each iteration, and with it the checks on the path.
+    Loc GenLoc(Node *n, bool again = false);
     // Set while GenLoc builds a location its caller uses before emitting
-    // any statement, over a path that emits none itself: an index held in a
-    // variable then stays the variable, where it is otherwise read into a
-    // temporary that later statements cannot change (IndexLoc).
+    // any other statement, over a path that writes nothing (HasStmts): an
+    // index held in a variable then stays the variable, where it is otherwise
+    // read into a temporary that later statements cannot change (IndexLoc).
     bool locnow = false;
     Loc GenLocNow(Node *n);
     Loc RelSlotNow(Node *n);
@@ -1347,7 +1363,15 @@ struct CodeGen {
             if (auto s = substs.find(n); s != substs.end()) return s->second;
         if (auto it = fillvalues.find(n); it != fillvalues.end())
             return LoadLoc(it->second, it->second.t, n->line);
+#ifndef NDEBUG
+        // What HasStmts promises of an operand it says no to.
+        auto from = body.size();
         auto x = n->CgX(*this);
+        assert(body.size() == from || HasStmts(n) ||
+               !StoresToProgram(string_view(body).substr(from)));
+#else
+        auto x = n->CgX(*this);
+#endif
         return Spills(n) && !IsCName(x) ? Snapshot(n->exprtype, x) : x;
     }
     // C compilers bound how deep an expression nests: clang to 256 brackets
@@ -1359,6 +1383,7 @@ struct CodeGen {
     // order.
     static constexpr int SPILLDEPTH = 32;
     static bool NestsDeep(Node *n, int levels = SPILLDEPTH);
+    static bool StoresToProgram(string_view lines);
     bool Spills(Node *n);
     void GenAny(Node *n, Dst d) {
         if (fillvalues.count(n)) LeafAny(n, d);
@@ -1571,7 +1596,7 @@ struct CodeGen {
     bool LoopDivisible(const Division &dv);
     static bool NarrowDivision(const Division &dv);
     string DivisionKey(const Division &dv, const VarDef **root = nullptr, bool *path = nullptr);
-    string FixedDivX(const Division &dv, const string &l, const function<string()> &plain,
+    string FixedDivX(const Division &dv, const string &l, const function<string(bool)> &plain,
                      Line line);
     string DivisorKey(Node *n, const VarDef **root = nullptr, bool *path = nullptr);
     string DivisorValue(Node *n, string &ok);

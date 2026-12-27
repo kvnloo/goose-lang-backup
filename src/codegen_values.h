@@ -546,12 +546,29 @@ inline string CodeGen::GenPure(Node *n) {
     return Snapshot(n->exprtype, GenX(n));
 }
 
+// x, an expression of C type ct that fails the program or has the checked
+// value, run here (Check).
+inline string CodeGen::Checked(const string &ct, const string &x) {
+    auto t = T();
+    L(ct, " ", t, " = ", x, ";");
+    return t;
+}
+
+// The check of i, a pure expression, against len: i itself where it passes,
+// as an int64_t. `again` marks the check a loop repeats with its path
+// (GenLoc), the one kind that is part of a larger expression.
+inline string CodeGen::IndexCheck(const string &i, const string &len, const string &loc,
+                                  bool again) {
+    return cat(again ? "GS_IDX_AGAIN" : "GS_IDX", "((int64_t)(", i, "), ", len, ", ", loc, ")");
+}
+
 // An integer `/` or `%` at storage s, through runtime.h's gs_div_/gs_mod_
 // macros. Those name their operands more than once, so an operand that is
 // not already a C name or a number is read into a temp first; a signed `%`
-// also gets the temp it keeps the remainder in.
+// also gets the temp it keeps the remainder in. `arm`: the division is one
+// arm of a conditional, which the caller runs as the check (FixedDivX).
 inline string CodeGen::DivX(bool div, IntStorage s, const string &l, const string &r,
-                            Line line) {
+                            Line line, bool arm) {
     auto pure = [&](const string &x) {
         auto core = x;
         while (core.size() > 2 && core.front() == '(' && core.back() == ')' &&
@@ -574,12 +591,15 @@ inline string CodeGen::DivX(bool div, IntStorage s, const string &l, const strin
     auto literal = !b.empty() && b.find_first_not_of("0123456789uUlL") == string::npos &&
                    b.find_first_of("123456789") != string::npos;
     auto loc = literal ? DebugLocArgs(line) : LocArgs(line, AB_DIVISION);
-    if (div) return DivQ(ct, cat("gs_div_", IntSfx(s), "(", a, ", ", b, ", ", loc, ")"), r);
-    if (IsUnsigned(s))
-        return DivQ(ct, cat("gs_mod_", IntSfx(s), "(", a, ", ", b, ", ", loc, ")"), r);
-    auto t = T();
-    L("int64_t ", t, ";");
-    return DivQ(ct, cat("gs_mod_", IntSfx(s), "(", t, ", ", a, ", ", b, ", ", loc, ")"), r);
+    string rem;
+    if (!div && !IsUnsigned(s)) {
+        auto t = T();
+        L("int64_t ", t, ";");
+        rem = cat(t, ", ");
+    }
+    auto q = DivQ(ct, cat(div ? "gs_div_" : "gs_mod_", IntSfx(s), "(", rem, a, ", ", b, ", ", loc,
+                          ")"), r);
+    return literal || arm ? q : Checked(ct, q);
 }
 
 // C compiler bug workaround [clang-uniform-division] (test/cc_bugs/README.md).
@@ -606,9 +626,10 @@ inline string CodeGen::DivQ(const string &ct, const string &q, const string &div
 // are, converted by its parameters; an infix operator takes lx and rx, by
 // default l and r cast to t, which realizes the implicit widening of
 // operands the typechecker unified without converting them. `nonneg`: a
-// `/`, `%` or `>>` computed unsigned and unchecked (Binary::nonneg).
+// `/`, `%` or `>>` computed unsigned and unchecked (Binary::nonneg). `arm`
+// is DivX's.
 inline string CodeGen::ArithX(TType op, TypeExpr *t, const string &l, const string &r, Line line,
-                              bool nonneg, string lx, string rx) {
+                              bool nonneg, string lx, string rx, bool arm) {
     assert(t->kind == TY_FLT || (t->kind == TY_INT && t->intstorage != IS_VARINT));
     switch (op) {
         case T_PLUSEQ:  op = T_PLUS;   break;
@@ -644,7 +665,7 @@ inline string CodeGen::ArithX(TType op, TypeExpr *t, const string &l, const stri
         case T_MINUS: return cat("gs_sub_", sfx, "(", l, ", ", r, OvfLocArgs(s, line), ")");
         case T_MUL:   return cat("gs_mul_", sfx, "(", l, ", ", r, OvfLocArgs(s, line), ")");
         case T_DIV: case T_MOD:
-            if (!nonneg) return DivX(op == T_DIV, s, l, r, line);
+            if (!nonneg) return DivX(op == T_DIV, s, l, r, line, arm);
             if (IsUnsigned(s))
                 return DivQ(ct, cat("(", ct, ")(", lx, op == T_DIV ? " / " : " % ", rx, ")"), r);
             return DivQ(ct, cat("(", ct, ")((uint64_t)(", lx, op == T_DIV ? ") / " : ") % ",
@@ -688,7 +709,7 @@ inline string CodeGen::FltStr(double v, bool f32) {
 // Indexed element location with bounds check (elided when the BCE pass
 // proved it redundant, or for provably in-range constant indices into
 // fixed arrays).
-inline CodeGen::Loc CodeGen::IndexLoc(Loc lv, Node *idxnode, Line ln, bool nobc) {
+inline CodeGen::Loc CodeGen::IndexLoc(Loc lv, Node *idxnode, Line ln, bool nobc, bool again) {
     if (lv.t->kind == TY_REF) DerefLoc(lv);
     auto v = ArrayView(lv);
     if (HasStmts(idxnode)) {
@@ -721,8 +742,16 @@ inline CodeGen::Loc CodeGen::IndexLoc(Loc lv, Node *idxnode, Line ln, bool nobc)
     auto il = Is<IntLit>(idxnode);
     auto statlen = lv.t->kind == TY_ARRAY && lv.t->arr->akind == A_FIXED
                        ? ArrSize(lv.t->arr) : -1;
-    if (nobc || (il && statlen >= 0 && il->val >= 0 && il->val < statlen)) ix = idx;
-    else ix = cat("GS_IDX((int64_t)(", idx, "), ", v.len, ", ", LocArgs(ln, AB_INDEX), ")");
+    if (nobc || (il && statlen >= 0 && il->val >= 0 && il->val < statlen)) {
+        ix = idx;
+    } else {
+        // The checked index is an int64_t, as the check's result is: a byte
+        // offset computed below at a narrower index's own width would wrap in
+        // an array over 2 GB (which no fixture makes).
+        auto loc = LocArgs(ln, AB_INDEX);
+        Check(IndexCheck(idx, v.len, loc));
+        ix = again ? IndexCheck(idx, v.len, loc, true) : cat("(int64_t)", idx);
+    }
     if (v.typedelems) {
         Loc r;
         r.t = v.elem;
@@ -814,10 +843,10 @@ inline void CodeGen::EmitHoistedCheck(Index *ta, Index *ea, const string &c) {
     auto tl = LocLine(ta->line), el = LocLine(ea->line);
     auto file = tf == ef ? tf : cat("(", c, ") ? ", tf, " : ", ef);
     auto line = tl == el ? tl : cat("(", c, ") ? ", tl, " : ", el);
-    L("(void)GS_IDX((int64_t)(", idx, "), ", v.len, ", ", file, ", ", line, ");");
+    Check(IndexCheck(idx, v.len, cat(file, ", ", line)));
 }
 
-inline CodeGen::Loc CodeGen::GenLoc(Node *n) {
+inline CodeGen::Loc CodeGen::GenLoc(Node *n, bool again) {
     if (auto it = fillvalues.find(n); it != fillvalues.end()) return it->second;
     if (auto id = Is<Ident>(n); id && !id->genericint) {
         assert(id->vdef);
@@ -826,16 +855,16 @@ inline CodeGen::Loc CodeGen::GenLoc(Node *n) {
     // A payload-less variant constant or a property (.len, .cap) is a value,
     // not a path: it is built on a temporary below like the other rvalues.
     if (auto d = Is<Dot>(n); d && d->IsField()) {
-        auto lv = GenLoc(d->obj);
+        auto lv = GenLoc(d->obj, again);
         if (lv.t->kind == TY_REF) DerefLoc(lv);
         auto ml = MemberLoc(lv, d);
         if (!fieldviews.empty()) UseFieldView(d, ml);
         return ml;
     }
     if (auto ix = Is<Index>(n)) {
-        auto lv = GenLoc(ix->obj);
+        auto lv = GenLoc(ix->obj, again);
         if (lv.t->kind == TY_REF) DerefLoc(lv);
-        return IndexLoc(lv, ix->idx, ix->line, ix->nobc);
+        return IndexLoc(lv, ix->idx, ix->line, ix->nobc, again);
     }
     // `&path` addressed as a location is the path itself: going through a
     // reference temporary would spell the value's stack a second way,
@@ -844,12 +873,13 @@ inline CodeGen::Loc CodeGen::GenLoc(Node *n) {
     if (auto u = Is<Unary>(n); u && u->op == T_BITAND &&
         (Is<Ident>(u->child) || Is<Dot>(u->child) || Is<Index>(u->child)) &&
         u->child->exprtype) {
-        if (u->child->exprtype->kind != TY_REF) return GenLoc(u->child);
+        if (u->child->exprtype->kind != TY_REF) return GenLoc(u->child, again);
         // `&r` of a reference to a resizable is the referent, reached as a
         // field or element through r is. A temporary would construct the
-        // value from this same node's location, without end.
+        // value from this same node's location, without end. (No fixture's
+        // `for` comes here, with `again`.)
         if (IsResz(n->exprtype)) {
-            auto lv = GenLoc(u->child);
+            auto lv = GenLoc(u->child, again);
             DerefLoc(lv);
             return lv;
         }
@@ -873,9 +903,9 @@ inline CodeGen::Loc CodeGen::GenLoc(Node *n) {
 }
 
 // GenLoc for a caller that uses the location before emitting any statement
-// (locnow). A path that emits statements of its own may change an index
-// variable between reading it and using the location, so it takes the
-// ordinary form.
+// that is not part of it (locnow). A path that runs something of its own
+// (HasStmts) may change an index variable between reading it and using the
+// location, so it takes the ordinary form.
 inline CodeGen::Loc CodeGen::GenLocNow(Node *n) {
     auto saved = locnow;
     locnow = !HasStmts(n);
@@ -884,12 +914,14 @@ inline CodeGen::Loc CodeGen::GenLocNow(Node *n) {
     return lv;
 }
 
-// Whether evaluating n emits no statement, writes nothing and cannot fail,
-// so that it can be evaluated after a destination it is stored to: a
-// variable of a fixed type, a constant, or what Speculatable accepts
-// without any bounds check.
+// Whether evaluating n writes nothing and cannot fail, so that it can be
+// evaluated after a destination it is stored to: a variable of a fixed type
+// that keeps its value, a constant, or what Speculatable accepts without any
+// bounds check. (No fixture stores a moved variable where that shows: a
+// place that holds a linear value takes no plain store, §5.5.)
 inline bool CodeGen::QuietValue(Node *n) {
-    if (auto id = Is<Ident>(n)) return id->vdef && n->exprtype && IsFix(n->exprtype);
+    if (auto id = Is<Ident>(n))
+        return id->vdef && !id->linearmove && n->exprtype && IsFix(n->exprtype);
     if (Is<IntLit>(n) || Is<FltLit>(n) || Is<BoolLit>(n) || Is<NullLit>(n)) return true;
     int budget = 16;
     return Speculatable(n, false, false, budget);
@@ -1833,10 +1865,11 @@ inline string CodeGen::GenPureVal(Node *n) {
 }
 
 // An operand whose value must not change before it is used: when `later`,
-// the code that runs between, has statements, its value lands in a temp
-// (GenPureVal). Code without statements calls nothing and assigns
-// nothing, so the operand's expression stands as it is -- unless its own
-// statements left more than a variable's name in it, which may hold a
+// that the code running between may write a variable or call something
+// (HasStmts), its value lands in a temp (GenPureVal). Other code changes
+// nothing that this operand reads, and the operand's own checks have run by
+// now (Check), so its expression stands as it is -- unless what it ran
+// itself left more than a variable's name in it, which may hold a
 // call that C could order after the later operands. A number is converted
 // to the operand's type as the temp would have converted it: a literal 1
 // shifted at u64 must not shift as a C int.
@@ -1854,17 +1887,72 @@ inline bool CodeGen::IsCName(const string &x) {
            all_of(x.begin(), x.end(), [](char c) { return isalnum((unsigned char)c) || c == '_'; });
 }
 
-// Whether n's value may take statements to compute: a call, control
-// expression or string literal in it, or a part deep enough to spill (GenX).
+// Whether computing n may write a variable of the program or call anything,
+// so that a value read before n has to be in a C variable of its own by
+// then (§3.15): a call, control expression, exit or move of a linear value
+// in it. String literals and a part deep enough to spill (GenX) count too.
+// Any other operand may still print statements, but these only check, and
+// read into C variables of their own (StoresToProgram).
 inline bool CodeGen::HasStmts(Node *n) {
     return n && (NestsDeep(n) || EmitsStmts(n));
 }
 
 inline bool CodeGen::EmitsStmts(Node *n) {
-    if (Is<Call>(n) || IsCtl(n) || Is<StrLit>(n) || Is<Yield>(n)) return true;
+    if (Is<Call>(n) || IsCtl(n) || IsDivergeStmt(n) || Is<StrLit>(n) || Is<Yield>(n)) return true;
+    // It leaves the linear values of its variable empty (Ident::CgX).
+    if (auto id = Is<Ident>(n); id && id->linearmove) return true;
     auto found = false;
     n->Children([&](Node *c) { found = found || EmitsStmts(c); });
     return found;
+}
+
+// Whether one of these lines of C, printed for an operand, stores to a
+// variable of the program: one whose name Sanitize made, or a member of the
+// globals' struct. The generator's own (T(), a stack's top) have neither
+// form. For assertion builds, which check HasStmts with it. It goes by the
+// text, so a store through a pointer of the generator's (`(*t1) = `) or
+// inside an `if` is not seen, only never mistaken for one.
+inline bool CodeGen::StoresToProgram(string_view lines) {
+    auto isid = [](char c) { return isalnum((unsigned char)c) || c == '_'; };
+    while (!lines.empty()) {
+        auto end = min(lines.find('\n'), lines.size());
+        auto l = lines.substr(0, end);
+        lines.remove_prefix(min(end + 1, lines.size()));
+        l.remove_prefix(min(l.find_first_not_of(' '), l.size()));
+        if (l.starts_with("if ") || l.starts_with("for ")) continue;
+        // The place stored to: what comes before the assignment operator
+        // (also a `+=`, but no comparison), or the first argument of a copy
+        // or fill.
+        auto eq = l.find("= ");
+        while (eq != string_view::npos && eq > 0 && strchr("=!<>", l[eq - 1]))
+            eq = l.find("= ", eq + 1);
+        if (l.ends_with("++;") || l.ends_with("--;")) eq = l.size() - 3;
+        for (auto f : { "GS_MEMZERO(", "GS_MEMCPY(", "gs_memmove(", "memmove(", "memset(" })
+            if (l.starts_with(f)) {
+                l.remove_prefix(string_view(f).size());
+                eq = l.find(',');
+            }
+        if (eq == string_view::npos) continue;
+        l = l.substr(0, eq);
+        // Its first name that is no type of a cast. A declaration has a
+        // second name right after the first.
+        for (size_t i = 0; i < l.size();) {
+            if (!isid(l[i])) { i++; continue; }
+            auto j = i;
+            while (j < l.size() && isid(l[j])) j++;
+            auto name = l.substr(i, j - i);
+            i = j;
+            while (j < l.size() && (l[j] == ' ' || l[j] == '*')) j++;
+            if (j < l.size() && j > i && (l[j] == ')' || isid(l[j]))) {
+                if (l[j] != ')') break;
+                continue;
+            }
+            if (name == "GS_GL" || name.ends_with("_g") || name.find("_g_") != string_view::npos)
+                return true;
+            break;
+        }
+    }
+    return false;
 }
 
 // Whether n is `levels` deep or deeper, as an expression whose control

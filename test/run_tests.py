@@ -96,6 +96,7 @@ from typing import NamedTuple
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "scripts"))
 import toolchain as tc
+import check_statements
 
 
 def native_modules(f, native):
@@ -962,6 +963,11 @@ class Runner:
                     args.append("--jit")
                 with self.gpu(modules):
                     gen[ol] = self.goose(*args, f)
+                if ol in levels and cfiles[ol].is_file():
+                    stray = check_statements.stray_checks(cfiles[ol].read_text(encoding="utf-8"))
+                    if stray:
+                        self.fail(f"check statements -O{ol} {name}: a check inside a larger "
+                                  "expression (test/check_statements.py)", "\n".join(stray))
 
     def build_options(self, key):
         """How a fixture's C is built: at a level ("0", "2"), its dump's
@@ -3568,6 +3574,25 @@ fn main() { if k == 0 { print(wrap().b); } else { print(second().d.len, start.b)
         except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
             r.fail("copy elision", str(e))
     r.show_task(copy_elision)
+
+    def operand_order():
+        from operand_order import check_operand_order
+        try:
+            n, _ = check_operand_order(exe, gendir)
+            r.ok(f"operand order: {n} programs with two operands in one construct behave as "
+                 "the same operands one statement at a time")
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
+            r.fail("operand order", str(e))
+    if r.jit:
+        r.show_task(operand_order)
+
+    def judges_checks():
+        try:
+            check_statements.self_test()
+            r.ok("check statements: the reader of the generated C judges written lines right")
+        except RuntimeError as e:
+            r.fail("check statements", str(e))
+    r.show_task(judges_checks)
 
     def main_stack():
         from main_stack import check_main_stack
