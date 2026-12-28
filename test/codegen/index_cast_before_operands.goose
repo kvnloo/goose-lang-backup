@@ -9,7 +9,7 @@ fn pick(v: i64[:], i: i64) -> i64 {
     return two(i as Id, v[v[i]]);
 }
 fn main() {
-    let v = [0, 2, 1];
+    let v = [0, 2, 1, 0];
     print(pick(v, 1));
     print(pick(v, 1000000000000));
 }

@@ -305,7 +305,8 @@ inline string Binary::CgX(CodeGen &cg) {
     } else {
         // Copyable fixed operands are read before later statements (§2).
         // A hoisted divisor can select the failure arm of FixedDivX
-        // without using the dividend. Its own checks must run first.
+        // without using the dividend. The checks of a debug build, which
+        // stay in the dividend's text (§3.15), must run first.
         auto loopdiv = (op == T_DIV || op == T_MOD) && lt->kind == TY_INT && !cg.divmagic.empty();
         l = cg.GenOperandVal(left, loopdiv || cg.HasStmts(right));
         r = cg.GenVal(right);

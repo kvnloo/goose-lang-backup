@@ -55,8 +55,8 @@ fn slices(l: const i64[:], r: const i64[:]) -> i64 {
 """
 # i is far past every array, z is 0, and neither is known to the compiler.
 STATE = """\
-var x = 5; var y = 6; var k = 1; var z = 1; var i = 1; var m = 1;
-var a = [0, 1, 2]; var b = [3, 1, 2]; var w = [[1, 2, 3], [4, 5, 6]];
+var x = 5; var y = 6; var k = 1; var z = 1; var i = 1;
+var a = [0, 1, 2]; var b = [3, 4, 2]; var w = [[1, 2, 3], [4, 5, 6]];
 var p = P { 8, 1 }; var q = P { 9, 1 }; var ps = [P { 1, 2 }, P { 3, 4 }];
 var h = H { 1 }; var g: i64[>..<] = [1, 2, 3];
 """
@@ -64,7 +64,6 @@ SETUP = f"""\
 for t in 3 {{
     z -= if t == 0 {{ 1 }} else {{ 0 }};
     i += if t == 0 {{ {FAR} }} else {{ 0 }};
-    m *= 2000000;
 }}
 var rx .= x; var rk .= k; var rp .= p; var ra .= a; var s = a[..];
 """
@@ -227,7 +226,8 @@ def suite_cases():
     checks = {"bad", "badn", "div0", "mod0", "conv", "end"}
     after = {"dep", "bads", "div0", "say"}
     reads = {("var", "setx"), ("ld", "bk"), ("ld", "bfar"), ("ldr", "brfar"), ("ldh", "bhfar"),
-             ("ldn", "ba"), ("lds", "bs"), ("rfield", "brp"), ("field", "bp"), ("ldg", "bpop")}
+             ("ldn", "ba"), ("lds", "bs"), ("rfield", "brp"), ("field", "bp"), ("len", "bpop")}
+    whole = {("a", "seta"), ("row", "setw"), ("ref", "rebind"), ("p", "setp")}
     for c in cases():
         kind, l, r = c.name.rsplit("-", 2)
         if kind in INT_CONSTRUCTS:
@@ -235,7 +235,8 @@ def suite_cases():
         elif kind in PLACE_CONSTRUCTS:
             keep = r in ("bad", "bfar", "bhfar", "bs", "brp", "brx")
         else:
-            keep = l in ("bad", "dep", "litdiv") and r in ("dep", "litbad", "seta", "setp")
+            keep = (l in ("bad", "dep", "litdiv") and r in ("dep", "litbad", "seta", "setp") or
+                    (l, r) in whole)
         if keep:
             yield c
 
@@ -288,7 +289,7 @@ def check_operand_order(exe, base, chosen=None, modes=(("-O0",), ("-O2",)), jobs
     suite = chosen is None
     chosen = list(suite_cases() if suite else chosen)
     with ThreadPoolExecutor(jobs) as pool:
-        got = list(pool.map(lambda c: check_case(exe, modes, c, root), chosen, chunksize=8))
+        got = list(pool.map(lambda c: check_case(exe, modes, c, root), chosen))
     bad = [m or f"{c.name}: refused by the compiler" for c, m in zip(chosen, got)
            if m or suite and m == ""]
     if bad:

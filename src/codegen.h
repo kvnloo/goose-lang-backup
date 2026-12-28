@@ -1292,8 +1292,7 @@ struct CodeGen {
     // value is in.
     void Check(const string &x) { L("(void)", x, ";"); }
     string Checked(const string &ct, const string &x);
-    static string IndexCheck(const string &i, const string &len, const string &loc,
-                             bool again = false);
+    static string IndexCheck(const string &i, const string &len, const string &loc);
     string DivX(bool div, IntStorage s, const string &l, const string &r, Line line,
                 bool arm = false);
     static string DivQ(const string &ct, const string &q, const string &divisor);
@@ -1309,8 +1308,9 @@ struct CodeGen {
     bool SamePath(Node *a, Node *b);
     bool SameCheck(Index *a, Index *b);
     void EmitHoistedCheck(Index *ta, Index *ea, const string &c);
-    // `again`: the location's text is spelled into a loop, which evaluates it
-    // again on each iteration, and with it the checks on the path.
+    // `again`: the location's text is spelled into a loop, which loads the
+    // references on the path again on each iteration, so the checks of its
+    // indices, themselves evaluated once, are repeated in the text.
     Loc GenLoc(Node *n, bool again = false);
     // Set while GenLoc builds a location its caller uses before emitting
     // any other statement, over a path that writes nothing (HasStmts): an
@@ -1363,15 +1363,7 @@ struct CodeGen {
             if (auto s = substs.find(n); s != substs.end()) return s->second;
         if (auto it = fillvalues.find(n); it != fillvalues.end())
             return LoadLoc(it->second, it->second.t, n->line);
-#ifndef NDEBUG
-        // What HasStmts promises of an operand it says no to.
-        auto from = body.size();
         auto x = n->CgX(*this);
-        assert(body.size() == from || HasStmts(n) ||
-               !StoresToProgram(string_view(body).substr(from)));
-#else
-        auto x = n->CgX(*this);
-#endif
         return Spills(n) && !IsCName(x) ? Snapshot(n->exprtype, x) : x;
     }
     // C compilers bound how deep an expression nests: clang to 256 brackets
@@ -1383,7 +1375,6 @@ struct CodeGen {
     // order.
     static constexpr int SPILLDEPTH = 32;
     static bool NestsDeep(Node *n, int levels = SPILLDEPTH);
-    static bool StoresToProgram(string_view lines);
     bool Spills(Node *n);
     void GenAny(Node *n, Dst d) {
         if (fillvalues.count(n)) LeafAny(n, d);

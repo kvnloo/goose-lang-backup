@@ -4125,13 +4125,14 @@ presence of aliases (`Snapshot`, `IndexLoc`, `GenSlice`, `Assign::CgStmt`,
   slices, capacities and relative references are `if` statements where they
   are made; those of an index, a conversion to an index type and a division
   go through `CodeGen::Check` and `CodeGen::Checked`, and in the lanes of a
-  `simd for` are statements that `Spmd` prints. `test/check_statements.py` looks for one of the latter that is part of
-  something else in the C of every fixture, and `test/operand_order.py`
-  compares constructs with two operands to the same operands written out as
-  statements.
-* The path to the sequence of a `for` is evaluated again on each iteration
-  (spec §6.5), so the checks on it run once as statements where they are due
-  and again with the path (`GS_IDX_AGAIN`). This is where the rule above is
+  `simd for` are statements that `Spmd` prints. `test/check_statements.py`
+  reads the generator's source for a place that makes one of the latter
+  without printing it, and `test/operand_order.py` compares constructs with
+  two operands to the same operands written out as statements.
+* The indices on the path to the sequence of a `for` are evaluated once, but
+  the references and slices on it are loaded again on each iteration (spec
+  §6.5), so the checks of the indices run once as statements where they are
+  due and again with the path (`GenLoc`). This is where the rule above is
   known not to hold yet. The bounds check pass judges the path once, before
   the loop, and leaves both checks out where the first iteration needs none,
   though the body may point a reference on the path at a shorter array
@@ -4141,14 +4142,12 @@ presence of aliases (`Snapshot`, `IndexLoc`, `GenSlice`, `Assign::CgStmt`,
   fixtures are expected failures.
 * A debug build's own checks (overflow, `as`) stay in the text of their
   expression, so where two operands fail, the later one's error can be the
-  one reported. No other check is left out because of them.
-* An operand's read stays in the text of its expression, to run where that
+  one reported, and where a later operand leaves, none may be. No other check
+  is left out because of them.
+* An operand's read may stay in the text of its expression, to run where that
   ends up, unless a later operand may write what it reads: where that one
-  calls something, holds a control expression or an exit, or moves a linear
-  value out of its variable (`HasStmts`), the earlier value goes to a C
-  variable first. Assertion builds look for a store to a variable of the
-  program in what any other operand printed (`StoresToProgram`, which goes
-  by the text and does not see one made through a pointer).
+  calls something, holds a control expression or moves a linear value out of
+  its variable (`HasStmts`), the earlier value goes to a C variable first.
 * An earlier scalar or fixed by-value argument is sampled before later
   operands or arguments run. A reference or slice samples its address or
   view; it does not copy the storage it reaches. Later permitted writes to

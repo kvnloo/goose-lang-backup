@@ -289,9 +289,6 @@ GS_API GS_NORETURN void gs_asfail_f(const char *why, double d, int f32, const ch
 #define GS_IDX(i, n, f, l) \
     ((uint64_t)(i) < (uint64_t)(n) ? (i) \
                                    : (gs_idxfail((int64_t)(i), (n), (f), (l)), (int64_t)0))
-/* The check of an index on the path to the sequence of a `for`, which the
-   loop runs again with the path. Every other check is a statement of its own. */
-#define GS_IDX_AGAIN(i, n, f, l) GS_IDX(i, n, f, l)
 
 /* Statically unreachable spots (e.g. an ADT tag no variant matches): checked
    in debug builds, an optimizer hint in release. */

@@ -96,7 +96,6 @@ from typing import NamedTuple
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "scripts"))
 import toolchain as tc
-import check_statements
 
 
 def native_modules(f, native):
@@ -963,11 +962,6 @@ class Runner:
                     args.append("--jit")
                 with self.gpu(modules):
                     gen[ol] = self.goose(*args, f)
-                if ol in levels and cfiles[ol].is_file():
-                    stray = check_statements.stray_checks(cfiles[ol].read_text(encoding="utf-8"))
-                    if stray:
-                        self.fail(f"check statements -O{ol} {name}: a check inside a larger "
-                                  "expression (test/check_statements.py)", "\n".join(stray))
 
     def build_options(self, key):
         """How a fixture's C is built: at a level ("0", "2"), its dump's
@@ -2283,6 +2277,25 @@ fn main() { if k == 0 { print(wrap().b); } else { print(second().d.len, start.b)
         else:
             r.ok("inline fn C")
     r.show_task(inline_fn_c)
+    # Where a loop fixes a divisor, the plain division runs only without a
+    # magic number, as the other arm of the conditional (FixedDivX). Run ahead
+    # of it the results are the same, but the division is not saved.
+    def fixed_divisions():
+        f = HERE / "codegen" / "loop_invariant_divisors.goose"
+        cfile = gendir / "loop_invariant_divisors-c.c"
+        code, out, err = r.goose("-O1", "-o", cfile, f)
+        if code != 0:
+            r.fail("fixed divisions C", out + err)
+            return
+        fixed = re.findall(r"!= GS_DIVU_NONE \? .*;$", cfile.read_text(), re.MULTILINE)
+        fails = r"\(gs_divfail\([^)]*\), 0\)"
+        arm = re.compile(rf" : (?:{fails}\);$|(?:\(GS_HAVE_U128 \? {fails} : )?GS_DIVQ\()")
+        early = [x for x in fixed if not arm.search(x)]
+        if early or not any("GS_DIVQ(" in x for x in fixed):
+            r.fail("fixed divisions C", "\n".join(early) or "no plain division in an arm")
+        else:
+            r.ok("fixed divisions C")
+    r.show_task(fixed_divisions)
     # A slice and a builder parameter are two C parameters each (spec C.3),
     # the slice's data pointer as `void *` (ParamFields).
     def member_params():
@@ -3554,6 +3567,16 @@ fn main() { if k == 0 { print(wrap().b); } else { print(second().d.len, start.b)
             r.fail("emit order", str(e))
     r.show_task(emit_order)
 
+    def check_statements():
+        from check_statements import check_statements
+        try:
+            n = check_statements(HERE.parent / "src")
+            r.ok(f"check statements: {n} places make an index, conversion or division check, "
+                 "each given straight to what prints it")
+        except (RuntimeError, OSError) as e:
+            r.fail("check statements", str(e))
+    r.show_task(check_statements)
+
     def deep_expressions():
         from deep_expressions import check_deep_expressions
         try:
@@ -3585,14 +3608,6 @@ fn main() { if k == 0 { print(wrap().b); } else { print(second().d.len, start.b)
             r.fail("operand order", str(e))
     if r.jit:
         r.show_task(operand_order)
-
-    def judges_checks():
-        try:
-            check_statements.self_test()
-            r.ok("check statements: the reader of the generated C judges written lines right")
-        except RuntimeError as e:
-            r.fail("check statements", str(e))
-    r.show_task(judges_checks)
 
     def main_stack():
         from main_stack import check_main_stack

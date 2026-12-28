@@ -555,11 +555,9 @@ inline string CodeGen::Checked(const string &ct, const string &x) {
 }
 
 // The check of i, a pure expression, against len: i itself where it passes,
-// as an int64_t. `again` marks the check a loop repeats with its path
-// (GenLoc), the one kind that is part of a larger expression.
-inline string CodeGen::IndexCheck(const string &i, const string &len, const string &loc,
-                                  bool again) {
-    return cat(again ? "GS_IDX_AGAIN" : "GS_IDX", "((int64_t)(", i, "), ", len, ", ", loc, ")");
+// as an int64_t.
+inline string CodeGen::IndexCheck(const string &i, const string &len, const string &loc) {
+    return cat("GS_IDX((int64_t)(", i, "), ", len, ", ", loc, ")");
 }
 
 // An integer `/` or `%` at storage s, through runtime.h's gs_div_/gs_mod_
@@ -750,7 +748,7 @@ inline CodeGen::Loc CodeGen::IndexLoc(Loc lv, Node *idxnode, Line ln, bool nobc,
         // an array over 2 GB (which no fixture makes).
         auto loc = LocArgs(ln, AB_INDEX);
         Check(IndexCheck(idx, v.len, loc));
-        ix = again ? IndexCheck(idx, v.len, loc, true) : cat("(int64_t)", idx);
+        ix = again ? IndexCheck(idx, v.len, loc) : cat("(int64_t)", idx);
     }
     if (v.typedelems) {
         Loc r;
@@ -917,8 +915,7 @@ inline CodeGen::Loc CodeGen::GenLocNow(Node *n) {
 // Whether evaluating n writes nothing and cannot fail, so that it can be
 // evaluated after a destination it is stored to: a variable of a fixed type
 // that keeps its value, a constant, or what Speculatable accepts without any
-// bounds check. (No fixture stores a moved variable where that shows: a
-// place that holds a linear value takes no plain store, §5.5.)
+// bounds check. (No fixture stores a moved variable where that shows.)
 inline bool CodeGen::QuietValue(Node *n) {
     if (auto id = Is<Ident>(n))
         return id->vdef && !id->linearmove && n->exprtype && IsFix(n->exprtype);
@@ -1887,72 +1884,24 @@ inline bool CodeGen::IsCName(const string &x) {
            all_of(x.begin(), x.end(), [](char c) { return isalnum((unsigned char)c) || c == '_'; });
 }
 
-// Whether computing n may write a variable of the program or call anything,
-// so that a value read before n has to be in a C variable of its own by
-// then (§3.15): a call, control expression, exit or move of a linear value
-// in it. String literals and a part deep enough to spill (GenX) count too.
-// Any other operand may still print statements, but these only check, and
-// read into C variables of their own (StoresToProgram).
+// Whether the value of an operand before n may have to be in a C variable of
+// its own by the time n is computed (§3.15): n holds a call, control
+// expression or yield, or moves a linear value out of its variable. String
+// literals and a part deep enough to spill (GenX) count too. Where this says
+// no, n may still print statements, but none that changes what was read
+// before and is still used: they check, or read into C variables of their
+// own. Those of an exit, whose defers may write anything, leave.
 inline bool CodeGen::HasStmts(Node *n) {
     return n && (NestsDeep(n) || EmitsStmts(n));
 }
 
 inline bool CodeGen::EmitsStmts(Node *n) {
-    if (Is<Call>(n) || IsCtl(n) || IsDivergeStmt(n) || Is<StrLit>(n) || Is<Yield>(n)) return true;
+    if (Is<Call>(n) || IsCtl(n) || Is<StrLit>(n) || Is<Yield>(n)) return true;
     // It leaves the linear values of its variable empty (Ident::CgX).
     if (auto id = Is<Ident>(n); id && id->linearmove) return true;
     auto found = false;
     n->Children([&](Node *c) { found = found || EmitsStmts(c); });
     return found;
-}
-
-// Whether one of these lines of C, printed for an operand, stores to a
-// variable of the program: one whose name Sanitize made, or a member of the
-// globals' struct. The generator's own (T(), a stack's top) have neither
-// form. For assertion builds, which check HasStmts with it. It goes by the
-// text, so a store through a pointer of the generator's (`(*t1) = `) or
-// inside an `if` is not seen, only never mistaken for one.
-inline bool CodeGen::StoresToProgram(string_view lines) {
-    auto isid = [](char c) { return isalnum((unsigned char)c) || c == '_'; };
-    while (!lines.empty()) {
-        auto end = min(lines.find('\n'), lines.size());
-        auto l = lines.substr(0, end);
-        lines.remove_prefix(min(end + 1, lines.size()));
-        l.remove_prefix(min(l.find_first_not_of(' '), l.size()));
-        if (l.starts_with("if ") || l.starts_with("for ")) continue;
-        // The place stored to: what comes before the assignment operator
-        // (also a `+=`, but no comparison), or the first argument of a copy
-        // or fill.
-        auto eq = l.find("= ");
-        while (eq != string_view::npos && eq > 0 && strchr("=!<>", l[eq - 1]))
-            eq = l.find("= ", eq + 1);
-        if (l.ends_with("++;") || l.ends_with("--;")) eq = l.size() - 3;
-        for (auto f : { "GS_MEMZERO(", "GS_MEMCPY(", "gs_memmove(", "memmove(", "memset(" })
-            if (l.starts_with(f)) {
-                l.remove_prefix(string_view(f).size());
-                eq = l.find(',');
-            }
-        if (eq == string_view::npos) continue;
-        l = l.substr(0, eq);
-        // Its first name that is no type of a cast. A declaration has a
-        // second name right after the first.
-        for (size_t i = 0; i < l.size();) {
-            if (!isid(l[i])) { i++; continue; }
-            auto j = i;
-            while (j < l.size() && isid(l[j])) j++;
-            auto name = l.substr(i, j - i);
-            i = j;
-            while (j < l.size() && (l[j] == ' ' || l[j] == '*')) j++;
-            if (j < l.size() && j > i && (l[j] == ')' || isid(l[j]))) {
-                if (l[j] != ')') break;
-                continue;
-            }
-            if (name == "GS_GL" || name.ends_with("_g") || name.find("_g_") != string_view::npos)
-                return true;
-            break;
-        }
-    }
-    return false;
 }
 
 // Whether n is `levels` deep or deeper, as an expression whose control
